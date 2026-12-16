@@ -8,12 +8,11 @@ It works for every conversation in the game and in the DLCs, including conversat
 
 ## What else to know
 
-- **A number means "this key answers now".** Once the keys can pick, each of the first ten replies shows its key, a small number to the left of the reply's text. While there is no number, the keys don't answer. Turn the numbers off with the **Show reply numbers** setting.
-- **The hotbar waits.** While the number row picks replies, the game's hotbar keys are switched off as a whole, so pressing 2 picks the second reply and does not also use the item in hotbar slot 2. This covers every hotbar key, also ones you rebound to other keys. As soon as the replies are answered or gone, the hotbar keys work again.
-- **A wait before the keys answer.**
-  - When you start the talk yourself (the interact key, E by default), or the conversation goes on after you answered, the keys answer half a second after the replies appear.
-  - A conversation that pops up by itself, for example in the middle of a fight, waits 2 seconds. Each number-row key you press during those 2 seconds starts the wait again, so if you are busy pressing hotbar keys it never takes one as an answer. Stop pressing number keys for 2 seconds and the numbers appear.
-  - During any wait, the hotbar works as usual. The numpad keys also wait, but pressing them does not start the wait again.
+- **What the numbers mean.** Once the keys can pick, each of the first ten replies shows its key, a small number to the left of the reply's text. A plain number: its number-row key answers now. A dimmed number: the number row alone does not answer; hold **Alt** with it, or use the numpad. No number: the keys don't answer. Turn the numbers off with the **Show reply numbers** setting.
+- **Half a second first.** The keys answer half a second after the replies appear. Until then, the hotbar works as usual.
+- **Pop-ups take Alt, so the hotbar stays yours.** When you start the talk yourself (the interact key, E by default), or the conversation goes on after you answered, the plain number keys answer. A conversation that pops up by itself, for example in the middle of a fight, leaves the number row to the hotbar: answer it with **Alt + number**, or with the numpad. Its numbers are dimmed until you hold Alt. Once you answer it, what follows in that conversation takes the plain number keys.
+- **The hotbar waits only while the number row answers.** While the number row picks replies (in a pop-up, only while Alt is held), the game's hotbar keys are switched off as a whole, so pressing 2 picks the second reply and does not also use the item in hotbar slot 2. This covers every hotbar key, also ones you rebound to other keys. As soon as the replies are answered or gone, or you let go of Alt in a pop-up, the hotbar keys work again.
+- **Numpad keys bound to something else.** The mod does not stop the game's own use of the numpad. If a numpad key is bound to something else in the game (voice chat, for example), pressing it while the numbers show does both.
 - **Not while typing.** The keys do nothing while you type in the chat or any text box, while the command menu or the pause menu is open, or while another window is open (in-game notifications, votes and hints don't count). A conversation waiting behind a notification is not on screen yet, so the keys leave it alone until it shows.
 
 ## Settings
@@ -22,7 +21,7 @@ In **Settings → Mods → Number Key Replies** (both are read while you play, a
 
 | Setting | Values | Default |
 |---|---|---|
-| Reply keys | **Numbers**: the number row and the numpad. **AltNumbers**: the number row while Alt is held, and the numpad (the number row alone stays with the hotbar). **Numpad**: the numpad only (the number row always stays with the hotbar; if you bound hotbar slots to numpad keys, a numpad key does both). | Numbers |
+| Reply keys | **Numbers**: the number row and the numpad (in a pop-up, the number row only while Alt is held). **AltNumbers**: the number row while Alt is held, and the numpad (the number row alone stays with the hotbar). **Numpad**: the numpad only (the number row always stays with the hotbar; if you bound hotbar slots to numpad keys, a numpad key does both). | Numbers |
 | Show reply numbers | On / off | On |
 
 ## Requirements

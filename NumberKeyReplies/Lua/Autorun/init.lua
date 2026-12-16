@@ -11,14 +11,15 @@
 -- so one press never both picks a reply and uses a hotbar item. A pick also blocks the hotbar for the rest of its own
 -- tick, in case UpdateSlotInput runs after think.
 --
--- The wait (S3): a conversation the player asked for (the interact key, InputType.Use, hit within INTERACT_WINDOW
--- seconds before its box was first shown, or a continuation of one the player already answered in the same box)
--- waits REPLY_DELAY. Any other conversation is a pop-up: it waits POPUP_DELAY, and every number-row hit meanwhile
--- restarts the wait, so a player pressing hotbar keys never answers one by accident. The hotbar works as usual during
--- any wait.
+-- The wait and the pop-up rule (S3): every set of replies waits REPLY_DELAY, never restarted; the hotbar works as usual
+-- meanwhile. A conversation the player asked for (the interact key, InputType.Use, or an answer, hit within
+-- INTERACT_WINDOW seconds before its box was first shown, or one the player already answered in in the same box) takes
+-- the plain number row in Keys = Numbers. Any other conversation is a pop-up: its number row picks only while Alt is
+-- held, so a player pressing hotbar keys never answers one by accident; the numpad picks as usual. A number shown
+-- dimmed means its plain number-row key does not pick now.
 --
 -- Lua/Autorun (STANDARDS.md): runs only while the mod is enabled. Safe to re-run on cl_reloadlua: the hook and the
--- patch replace themselves by name, and a reply's number label is found by its UserData before one is added.
+-- patch replace themselves by name, and the first conversation seen takes off the number labels an earlier load left.
 
 local M = {}
 M.Path = ...
@@ -26,10 +27,8 @@ M.Path = ...
 local mod_info = select(2, ...)
 M.Package = type(mod_info) == "table" and mod_info.Package or nil
 M.VERSION = "0.1.0"
--- Seconds after a set of live replies first appears before the keys pick (S3): for a conversation the player asked
--- for, and for a pop-up (restarted by every number-row hit).
+-- Seconds after a set of live replies first appears before the keys pick (S3), for every conversation.
 M.REPLY_DELAY = 0.5
-M.POPUP_DELAY = 2
 -- Seconds before a box is first shown in which an interact-key hit makes it asked for (covers multiplayer latency).
 M.INTERACT_WINDOW = 2
 -- Replies 1 to 10 have keys (0 is the tenth).
@@ -52,7 +51,8 @@ M.LABEL_WIDTH = 0.05
 local box_types = {}
 
 -- Published by think for the hotbar patch, which only reads them: live replies past their delay with nothing
--- blocking the keys (armed), and whether the number row picks replies right now (row_keys).
+-- blocking the keys (armed), and whether the number row picks replies right now (row_keys: Numbers in a conversation
+-- the player asked for, or Alt held in Numbers or AltNumbers).
 M.armed = false
 M.row_keys = false
 M.enabled = false
@@ -125,8 +125,8 @@ local interact_readable = true
 
 local function interact_unreadable(err)
     interact_readable = false
-    log_once("interact", "could not read the interact key (" .. tostring(err) .. "); every conversation waits as a "
-        .. "pop-up.")
+    log_once("interact", "could not read the interact key (" .. tostring(err) .. "); every conversation is a pop-up "
+        .. "(Alt + number, or the numpad).")
 end
 
 do
@@ -159,6 +159,20 @@ do
     if not ok or crew_static == nil then
         M.log("CrewManager is not readable, so the command menu does not pause the keys.")
         crew_static = nil
+    end
+end
+
+-- A dimmed number: GUIStyle.TextColorDim's own value (GUIStyle.cs: Color(153, 153, 153, 153)), a grey at lower alpha.
+-- Whole numbers pick Color's int overload (a fraction would be truncated to 0 or 1).
+local dim_color = nil
+-- The labels' own text color, read from the first label this load makes.
+local normal_color = nil
+
+do
+    local ok = pcall(function() dim_color = Color(153, 153, 153, 153) end)
+    if not ok or dim_color == nil then
+        M.log("Color is not readable, so the numbers are never dimmed.")
+        dim_color = nil
     end
 end
 
@@ -255,21 +269,65 @@ local function label_failed(err)
     log_once("labels", "could not show the number keys on the replies: " .. tostring(err))
 end
 
--- Shows the reply's key ("1", ..., "0") to the left of its text; once per button.
-local function show_label(button, position)
+-- Draws a label dimmed or in its own color. OverrideTextColor sets every state's color: the button hands its own
+-- state (hover, pressed) down to its children (GUIButton.Update), and TextColor alone is only the idle state's.
+local function paint(label, dim)
+    local color = dim and dim_color or normal_color
+    if color ~= nil then label.OverrideTextColor(color) end
+end
+
+-- Shows the reply's key ("1", ..., "0") to the left of its text, dimmed when `dim`; once per button.
+local function show_label(button, position, dim)
     if labels_failed then return end
+    local rect = nil
     local ok, err = pcall(function()
         local existing = button.GetChildByUserData(M.LABEL_TAG)
         if existing ~= nil then
             existing.Visible = true
+            paint(existing, dim)
             return
         end
-        local rect = GUI.RectTransform(Vector2(M.LABEL_WIDTH, 1), button.RectTransform, GUI.Anchor.CenterLeft,
+        rect = GUI.RectTransform(Vector2(M.LABEL_WIDTH, 1), button.RectTransform, GUI.Anchor.CenterLeft,
             GUI.Pivot.CenterRight)
         local label = GUI.TextBlock(rect, tostring(position % 10), nil, nil, GUI.Alignment.Center)
+        rect = nil
         label.UserData = M.LABEL_TAG
         label.CanBeFocused = false
         label.IgnoreLayoutGroups = true
+        if normal_color == nil then normal_color = label.TextColor end
+        if dim then paint(label, dim) end
+    end)
+    if not ok then
+        -- A child rect with no component makes GetAllChildren yield null there, which ends a Lua for early: take it
+        -- off the button.
+        if rect ~= nil then pcall(function() rect.Parent = nil end) end
+        label_failed(err)
+    end
+end
+
+local function dim_label(button, dim)
+    if labels_failed then return end
+    local ok, err = pcall(function()
+        local existing = button.GetChildByUserData(M.LABEL_TAG)
+        if existing ~= nil then paint(existing, dim) end
+    end)
+    if not ok then label_failed(err) end
+end
+
+local cleared = false
+
+-- Takes off the number labels an earlier load left in this list (cl_reloadlua), once per load, so no number shows
+-- before its key works and every label in use was made by this load. Collected first: taking a child off while the
+-- walk runs would change the collection under it.
+local function clear_old_labels(content)
+    cleared = true
+    if labels_failed then return end
+    local ok, err = pcall(function()
+        local old = {}
+        each(content.GetAllChildren(), function(child)
+            if child ~= nil and child.UserData == M.LABEL_TAG then old[#old + 1] = child end
+        end)
+        for _, label in ipairs(old) do label.RectTransform.Parent = nil end
     end)
     if not ok then label_failed(err) end
 end
@@ -373,9 +431,18 @@ end
 local function set_labels(found, show)
     for position, button in ipairs(found.live) do
         if position > M.MAX_KEYS then break end
-        if show then show_label(button, position) else hide_label(button) end
+        if show then show_label(button, position, found.dim) else hide_label(button) end
     end
     found.labels_on = show
+end
+
+-- Dims or restores the numbers of a set; only when that changes.
+local function dim_labels(found, dim)
+    found.dim = dim
+    for position, button in ipairs(found.live) do
+        if position > M.MAX_KEYS then break end
+        dim_label(button, dim)
+    end
 end
 
 local function hide_labels(found)
@@ -397,7 +464,7 @@ local function is_recent(at, now)
 end
 
 -- The live replies of `box`, read again only when the box, its list's child count or a cached reply's state changed.
--- A new set of replies starts its wait: asked for when the box was asked for (the interact key hit, or a reply
+-- A new set of replies starts its wait; it is asked for when the box was asked for (the interact key hit, or a reply
 -- answered, within INTERACT_WINDOW before the box was first shown: a talk, or the same conversation going on in a new
 -- box) or the player answered an earlier set in it.
 local function live_replies(box, now)
@@ -409,6 +476,7 @@ local function live_replies(box, now)
         if count == old.count and still_live(old.live) then return old end
     else
         content = box.FindChild(M.LIST_TAG, true).Content
+        if not cleared then clear_old_labels(content) end
         count = content.CountChildren
     end
     local live = scan(content)
@@ -429,7 +497,7 @@ local function live_replies(box, now)
     seen = {
         box = box, content = content, count = count, live = live, wait_from = now, waited = false,
         asked = box_asked or box_answered, box_asked = box_asked, box_answered = box_answered,
-        labels_armed = false, labels_on = false,
+        labels_armed = false, labels_on = false, dim = false,
     }
     return seen
 end
@@ -461,12 +529,12 @@ local function pressed_reply(count, row_now, was_row, was_armed)
     return nil
 end
 
--- Whether any number-row key (0 to 9) was hit this tick.
-local function is_row_hit()
-    for i = 1, 10 do
-        if PlayerInput.KeyHit(row_keys[i]) then return true end
-    end
-    return false
+-- Whether the plain number row picks replies now (S3): in Numbers, for a conversation the player asked for; while Alt
+-- is held, in Numbers (a pop-up) and AltNumbers; never in Numpad.
+local function row_picks(mode, asked)
+    if mode == "Numpad" then return false end
+    if mode == "Numbers" and asked then return true end
+    return PlayerInput.IsAltDown() == true
 end
 
 local function interact_hit()
@@ -494,14 +562,10 @@ function M.reset()
     M.armed, M.row_keys = false, false
 end
 
--- Whether the set's wait is over (S3). A pop-up's wait restarts on every number-row hit until it is over.
+-- Whether the set's wait is over (S3).
 local function is_waited(found, now)
     if found.waited then return true end
-    local delay = found.asked and M.REPLY_DELAY or M.POPUP_DELAY
-    if now - found.wait_from < delay then
-        if not found.asked and is_row_hit() then found.wait_from = now end
-        return false
-    end
+    if now - found.wait_from < M.REPLY_DELAY then return false end
     found.waited = true
     return true
 end
@@ -532,10 +596,15 @@ local function update()
     if covered or is_input_blocked() then return end
     local mode = keys_mode()
     M.armed = true
-    M.row_keys = mode == "Numbers" or (mode == "AltNumbers" and PlayerInput.IsAltDown() == true)
+    M.row_keys = row_picks(mode, found.asked)
+    -- Dimmed while the plain number key does not pick (S6); repainted only when that changes.
+    local dim = not M.row_keys
     if not found.labels_armed then
         found.labels_armed = true
+        found.dim = dim
         sync_labels(found)
+    elseif dim ~= found.dim then
+        dim_labels(found, dim)
     end
     local n = pressed_reply(#found.live, M.row_keys, was_row, was_armed)
     if n == nil then return end

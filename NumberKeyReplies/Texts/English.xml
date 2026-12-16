@@ -4,7 +4,7 @@
 <infotexts language="English" nowhitespace="false" translatedname="English">
   <Number_x0020_Key_x0020_Replies.Keys.DisplayName>Reply keys</Number_x0020_Key_x0020_Replies.Keys.DisplayName>
   <Number_x0020_Key_x0020_Replies.Keys.Description>Which keys pick a conversation reply: 1 the first, 0 the tenth.</Number_x0020_Key_x0020_Replies.Keys.Description>
-  <Number_x0020_Key_x0020_Replies.Keys.Tooltip>Numbers: the number row and the numpad. AltNumbers: the number row while Alt is held, and the numpad. Numpad: the numpad only. While the number row picks replies, the hotbar ignores it.</Number_x0020_Key_x0020_Replies.Keys.Tooltip>
+  <Number_x0020_Key_x0020_Replies.Keys.Tooltip>Numbers: the number row and the numpad (in a conversation that pops up by itself, the number row only while Alt is held). AltNumbers: the number row while Alt is held, and the numpad. Numpad: the numpad only. While the number row picks replies, the hotbar ignores it. A dimmed number means: hold Alt, or use the numpad.</Number_x0020_Key_x0020_Replies.Keys.Tooltip>
   <Number_x0020_Key_x0020_Replies.Keys.DisplayCategory>Number Key Replies</Number_x0020_Key_x0020_Replies.Keys.DisplayCategory>
   <Number_x0020_Key_x0020_Replies.ShowNumbers.DisplayName>Show reply numbers</Number_x0020_Key_x0020_Replies.ShowNumbers.DisplayName>
   <Number_x0020_Key_x0020_Replies.ShowNumbers.Description>Each conversation reply shows its key to the left of its text.</Number_x0020_Key_x0020_Replies.ShowNumbers.Description>
