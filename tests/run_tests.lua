@@ -218,7 +218,11 @@ new_component = function(type_name, parent, extra, getters, private)
     local comp, values
     all_getters.CountChildren = function() return #world.kids[comp] end
     all_getters.Parent = function() return world.parents[comp] end
-    all_getters.Children = function() return clr_enumerable({ table.unpack(world.kids[comp]), }) end
+    all_getters.Children = function()
+        local kids = {}
+        for i, kid in ipairs(world.kids[comp]) do kids[i] = kid end
+        return clr_enumerable(kids)
+    end
     comp, values = object(type_name, fields, all_getters, private)
     world.kids[comp] = {}
     values.FindChild = method(comp, function(data, recursive) return find_child(comp, data, recursive) end)
