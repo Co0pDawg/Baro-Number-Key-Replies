@@ -2105,14 +2105,16 @@ test("CrewManager missing: the mod is off, said once", function()
     eq("no pick", #world.selected, 0)
 end)
 
-test("the command menu's state unreadable: no pick", function()
-    reset_stubs()
-    local mod = load_mod()
-    armed_talk(mod)
-    world.command = nil
-    tick()
-    tick({ "NumPad1", })
-    eq("no pick", #world.selected, 0)
+test("a menu state that is not a boolean: no pick", function()
+    for _, field in ipairs({ "command", "blocking_menu", }) do
+        reset_stubs()
+        local mod = load_mod()
+        armed_talk(mod)
+        world[field] = nil
+        tick()
+        tick({ "NumPad1", })
+        eq(field .. ": no pick", #world.selected, 0)
+    end
 end)
 
 test("a hook that cannot be added turns the mod off, the one already added included", function()
