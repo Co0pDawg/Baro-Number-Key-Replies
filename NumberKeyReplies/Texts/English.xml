@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Number Key Replies' texts: the settings' texts (LuaCs looks them up as <package name>.<setting>.<field>, the package
+     name XML-encoded: a space is _x0020_). -->
+<infotexts language="English" nowhitespace="false" translatedname="English">
+  <Number_x0020_Key_x0020_Replies.Keys.DisplayName>Reply keys</Number_x0020_Key_x0020_Replies.Keys.DisplayName>
+  <Number_x0020_Key_x0020_Replies.Keys.Description>Which keys pick a conversation reply: 1 the first, 0 the tenth.</Number_x0020_Key_x0020_Replies.Keys.Description>
+  <Number_x0020_Key_x0020_Replies.Keys.Tooltip>Numbers: the number row and the numpad. AltNumbers: the number row while Alt is held, and the numpad. Numpad: the numpad only. While the number row picks replies, the hotbar ignores it.</Number_x0020_Key_x0020_Replies.Keys.Tooltip>
+  <Number_x0020_Key_x0020_Replies.Keys.DisplayCategory>Number Key Replies</Number_x0020_Key_x0020_Replies.Keys.DisplayCategory>
+  <Number_x0020_Key_x0020_Replies.ShowNumbers.DisplayName>Show reply numbers</Number_x0020_Key_x0020_Replies.ShowNumbers.DisplayName>
+  <Number_x0020_Key_x0020_Replies.ShowNumbers.Description>Each conversation reply shows its key to the left of its text.</Number_x0020_Key_x0020_Replies.ShowNumbers.Description>
+  <Number_x0020_Key_x0020_Replies.ShowNumbers.Tooltip>Shows 1 to 9 and 0 beside the replies the keys can pick.</Number_x0020_Key_x0020_Replies.ShowNumbers.Tooltip>
+  <Number_x0020_Key_x0020_Replies.ShowNumbers.DisplayCategory>Number Key Replies</Number_x0020_Key_x0020_Replies.ShowNumbers.DisplayCategory>
+</infotexts>

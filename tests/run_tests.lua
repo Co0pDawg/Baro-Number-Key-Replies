@@ -1,0 +1,1464 @@
+-- Offline tests for Number Key Replies. Run from the repo root on reference Lua and on MoonSharp (what LuaCs uses):
+--   lua tests/run_tests.lua
+--   pwsh -NoProfile -File tools/run_moonsharp.ps1
+-- It loads the real NumberKeyReplies/Lua/Autorun/init.lua against stub game globals and prints one FAIL line per
+-- failed check, a summary, and exits 1 when anything failed.
+--
+-- The stubs copy ConversationAction.cs (CreateDialog, AssignActionsToButtons, DisableButtons): a first dialog, a
+-- continued one in the same box (answered buttons above live ones) and the multiplayer form (UserData a Pair). They
+-- also copy how values reach Lua in game: a C# List is a fresh table copy, an IEnumerable is walked once by a bare for,
+-- enums are numbers, a missing member is an error, a private setter refuses until made accessible, and a number
+-- passed from Lua to a C# delegate arrives as a double, which `userdata as int?` reads as 0. What they cannot show
+-- (the relay box in the running game, the order of the patch and think) is covered by TESTING.md's first steps.
+
+local script_dir = (arg and arg[0] or ""):match("^(.*)[/\\][^/\\]*$") or "."
+local MOD_DIR = script_dir .. "/../NumberKeyReplies"
+local MOD_FILE = MOD_DIR .. "/Lua/Autorun/init.lua"
+
+-- Assertions -----------------------------------------------------------------------------------------------------
+
+local passed, failed = 0, 0
+local real_print = print
+
+local function check(name, condition, detail)
+    if condition then
+        passed = passed + 1
+    else
+        failed = failed + 1
+        real_print("FAIL " .. name .. (detail and (": " .. detail) or ""))
+    end
+end
+
+local function eq(name, got, want)
+    check(name, got == want, "got " .. tostring(got) .. ", want " .. tostring(want))
+end
+
+local function test(name, body)
+    local ok, err = pcall(body)
+    check(name .. " (ran without error)", ok, tostring(err))
+end
+
+-- Engine stubs ---------------------------------------------------------------------------------------------------
+
+local world
+local NIL = {} -- a member whose value is null
+
+-- A game object as Lua sees it: reading or writing a member it does not have is an error, not nil. `getters` are
+-- computed members, `private` members have a private setter (an error until made accessible).
+local function object(type_name, fields, getters, private)
+    local values = {}
+    for key, value in pairs(fields) do values[key] = value end
+    getters = getters or {}
+    private = private or {}
+    local obj = {}
+    setmetatable(obj, {
+        __index = function(_, key)
+            if getters[key] then return getters[key]() end
+            local value = values[key]
+            if value == nil then error("cannot access field " .. tostring(key) .. " of " .. type_name, 2) end
+            if value == NIL then return nil end
+            return value
+        end,
+        __newindex = function(_, key, value)
+            if values[key] == nil then error("cannot access field " .. tostring(key) .. " of " .. type_name, 2) end
+            if private[key] and not world.accessible[type_name .. "." .. key] then
+                error("property " .. key .. " of " .. type_name .. " has no public setter", 2)
+            end
+            if value == nil then value = NIL end
+            if type(private[key]) == "function" then value = private[key](value) end
+            values[key] = value
+        end,
+    })
+    return obj, values
+end
+
+-- A C# method on obj: callable as obj.M(...) or obj:M(...), as MoonSharp allows.
+local function method(obj, fn)
+    return function(first, ...)
+        if first == obj then return fn(...) end
+        return fn(first, ...)
+    end
+end
+
+-- A C# List as Lua reads it: a fresh table copy.
+local function clr_list(values)
+    local copy = {}
+    for i, value in ipairs(values) do copy[i] = value end
+    return copy
+end
+
+-- An IEnumerable (a LINQ result): walked once by a bare for; walking it again is an error.
+local function clr_enumerable(values)
+    local i, done = 0, false
+    return function()
+        if done then error("collection already walked", 2) end
+        i = i + 1
+        local value = values[i]
+        if value == nil then done = true end
+        return value
+    end
+end
+
+-- A delegate as Lua reads it: calling it, or its Invoke, from Lua hands Lua numbers over as doubles.
+local function lua_delegate(button)
+    local delegate = { Invoke = function(...)
+        local args = { ... }
+        if args[1] ~= button then table.remove(args, 1) end
+        return world.handlers[button](args[1], args[2], false)
+    end, }
+    setmetatable(delegate, { __call = function(_, b, data) return world.handlers[button](b, data, false) end, })
+    return delegate
+end
+
+-- GUI components ---------------------------------------------------------------------------------------------------
+
+-- An enum value of a registered type (or nested in one) as Lua reads it: typed userdata, equal only to the same enum
+-- value, never to a number. (Only enums of unregistered types reach Lua as numbers.)
+local function enum_value(type_name, name, number)
+    return setmetatable({}, {
+        __tostring = function() return type_name .. "." .. name end,
+        __index = function(_, key)
+            if key == "_name" then return name end
+            if key == "_number" then return number end
+            error("cannot access field " .. tostring(key) .. " of " .. type_name)
+        end,
+    })
+end
+
+local MESSAGE_BOX_TYPE = {}
+for number, name in ipairs({ "Default", "InGame", "Vote", "Hint", "Tutorial", "Warning", }) do
+    MESSAGE_BOX_TYPE[name] = enum_value("Barotrauma.GUIMessageBox+Type", name, number - 1)
+end
+local MESSAGE_BOX_TYPE_STATIC = object("Barotrauma.GUIMessageBox+Type", MESSAGE_BOX_TYPE)
+
+local new_component
+
+local function rect_transform(parent_rect)
+    return object("Barotrauma.RectTransform", { Parent = parent_rect or NIL, GUIComponent = NIL, })
+end
+
+local function add_child(parent, child)
+    local kids = world.kids[parent]
+    kids[#kids + 1] = child
+    world.parents[child] = parent
+end
+
+local function descendants(component, out)
+    for _, kid in ipairs(world.kids[component]) do
+        out[#out + 1] = kid
+        descendants(kid, out)
+    end
+    return out
+end
+
+local function find_child(component, data, recursive)
+    for _, kid in ipairs(world.kids[component]) do
+        if kid.UserData == data then return kid end
+    end
+    if recursive then
+        for _, kid in ipairs(world.kids[component]) do
+            local found = find_child(kid, data, true)
+            if found ~= nil then return found end
+        end
+    end
+    return nil
+end
+
+-- A GUIComponent with the members the mod may read; `extra` adds a subclass's members.
+new_component = function(type_name, parent, extra, getters, private)
+    local fields = {
+        UserData = NIL, CanBeFocused = true, Visible = true, IgnoreLayoutGroups = false, Selected = false,
+        ExternalHighlight = false,
+        RectTransform = rect_transform(parent and parent.RectTransform),
+    }
+    for key, value in pairs(extra or {}) do fields[key] = value end
+    local all_getters = {}
+    for key, fn in pairs(getters or {}) do all_getters[key] = fn end
+    local comp, values
+    all_getters.CountChildren = function() return #world.kids[comp] end
+    comp, values = object(type_name, fields, all_getters, private)
+    world.kids[comp] = {}
+    values.FindChild = method(comp, function(data, recursive) return find_child(comp, data, recursive) end)
+    values.GetChildByUserData = method(comp, function(data) return find_child(comp, data, false) end)
+    values.GetAllChildren = method(comp, function()
+        world.scans = world.scans + 1
+        return clr_enumerable(descendants(comp, {}))
+    end)
+    if parent ~= nil then add_child(parent, comp) end
+    return comp, values
+end
+
+local function remove_box(box)
+    for i, b in ipairs(world.boxes) do
+        if b == box then
+            table.remove(world.boxes, i)
+            return
+        end
+    end
+end
+
+local function is_open(box)
+    for _, b in ipairs(world.boxes) do
+        if b == box then return true end
+    end
+    return false
+end
+
+-- A GUIMessageBox. InGame (the conversation) closes animated: it stays in MessageBoxes until finish_closing.
+local function new_message_box(kind, data)
+    local box, values = new_component("Barotrauma.GUIMessageBox", nil,
+        { MessageBoxType = kind, Closed = false, DrawOnTop = false, OnEnterPressed = NIL, Buttons = NIL,
+            UserData = data or NIL, },
+        nil, { Buttons = true, })
+    values.Close = method(box, function()
+        values.Closed = true
+        if kind == MESSAGE_BOX_TYPE.InGame then
+            world.closing[box] = true
+        else
+            remove_box(box)
+        end
+    end)
+    world.boxes[#world.boxes + 1] = box
+    return box, values
+end
+
+local function finish_closing()
+    for box in pairs(world.closing) do remove_box(box) end
+    world.closing = {}
+end
+
+local function new_pair(first, second)
+    return object("Barotrauma.Pair`2", { First = first, Second = second, })
+end
+
+-- A reply button (CreateConversation): text block child, focusable, green text.
+local function new_button(parent)
+    local button, values = new_component("Barotrauma.GUIButton", parent, { ClickSound = 0, OnClicked = NIL, })
+    new_component("Barotrauma.GUITextBlock", button)
+    return button, values
+end
+
+-- ConversationAction.DisableButtons.
+local function disable_buttons(buttons, selected)
+    for _, button in ipairs(buttons) do
+        if button.CanBeFocused then
+            button.CanBeFocused = false
+            if button == selected then button.Selected = true end
+        end
+    end
+end
+
+local function all_buttons(content)
+    local out = {}
+    for _, child in ipairs(descendants(content, {})) do
+        if world.is_button[child] then out[#out + 1] = child end
+    end
+    return out
+end
+
+-- ConversationAction.CreateDialog. opts: options (texts), closing (0-based indexes), action_id (the multiplayer form:
+-- the box's UserData is a Pair and a click sends the answer), no_close (disableCloseButton), new_sprite (an event
+-- sprite the open box lacks: CreateDialog closes the open box, which slides out, and opens a new one after it).
+local function create_dialog(opts)
+    local options = opts.options or {}
+    local box = world.last_box
+    local list
+    if opts.new_sprite and box ~= nil and not box.Closed and is_open(box) then box.Close() end
+    if box ~= nil and not box.Closed and is_open(box) then
+        if opts.action_id ~= nil and type(box.UserData) == "table" then
+            box.UserData = new_pair("ConversationAction", opts.action_id)
+        end
+        list = box.FindChild("conversationlist", true)
+        disable_buttons(all_buttons(list.Content), nil)
+    else
+        local data = opts.action_id ~= nil and new_pair("ConversationAction", opts.action_id) or "ConversationAction"
+        box = new_message_box(MESSAGE_BOX_TYPE.InGame, data)
+        world.last_box = box
+        local inner = new_component("Barotrauma.GUIFrame", box)
+        local list_values
+        list, list_values = new_component("Barotrauma.GUIListBox", inner, { Content = NIL, })
+        list_values.Content = new_component("Barotrauma.GUIFrame", list)
+        list.UserData = "conversationlist"
+    end
+    local content = list.Content
+    -- CreateConversation: a layout group per step, a chat head, the text block and one button per option.
+    local step = new_component("Barotrauma.GUILayoutGroup", content)
+    new_component("Barotrauma.GUICustomComponent", step)
+    local text_content = new_component("Barotrauma.GUILayoutGroup", step)
+    local text = new_component("Barotrauma.GUITextBlock", text_content)
+    text.UserData = "text"
+    local buttons = {}
+    for i = 1, #options do
+        local button, values = new_button(text_content)
+        world.is_button[button] = true
+        buttons[i] = button
+        values.OnClicked = lua_delegate(button)
+    end
+    -- AssignActionsToButtons.
+    local closing = {}
+    for _, index in ipairs(opts.closing or {}) do closing[index] = true end
+    if #options == 0 and not opts.no_close then
+        local continue = new_component("Barotrauma.GUIButton", world.kids[box][1])
+        continue.UserData = "ContinueButton"
+    end
+    for i, button in ipairs(buttons) do
+        button.UserData = i - 1
+        world.handlers[button] = function(btn, userdata, from_clr)
+            -- `userdata as int?`: only a CLR Int32 reads as itself; a Lua number arrives as a double, read as 0.
+            local option = (from_clr and type(userdata) == "number") and userdata or 0
+            world.clicked[#world.clicked + 1] = btn
+            if opts.action_id == nil then
+                world.selected[#world.selected + 1] = option
+                disable_buttons(buttons, btn)
+                btn.ExternalHighlight = true
+            else
+                -- SendResponse; the clicked button is no longer focusable, so DisableButtons does not select it.
+                world.sent[#world.sent + 1] = { id = opts.action_id, option = option, }
+                btn.CanBeFocused = false
+                btn.ExternalHighlight = true
+                disable_buttons(buttons, btn)
+            end
+            if closing[i - 1] then box.Close() end
+            return true
+        end
+    end
+    return box, buttons
+end
+
+-- Global stubs -----------------------------------------------------------------------------------------------------
+
+local KEY_NAMES = {}
+for d = 0, 9 do
+    KEY_NAMES[#KEY_NAMES + 1] = "D" .. d
+    KEY_NAMES[#KEY_NAMES + 1] = "NumPad" .. d
+end
+
+local PACKAGE = object("Barotrauma.ContentPackage", { Name = "Number Key Replies", })
+
+local function reset_stubs(opts)
+    opts = opts or {}
+    world = {
+        clock = 1000, hits = {}, alt = false, subscriber = nil, pause = false, settings_menu = false,
+        command = false, boxes = {}, closing = {}, hooks = {}, patches = {}, printed = {}, accessible = {},
+        handlers = {}, kids = {}, parents = {}, is_button = {}, selected = {}, sent = {},
+        clicked = {}, relays = {}, sounds = 0, scans = 0, hotbar_runs = 0, hotbar_uses = 0, labels_made = 0,
+        settings = { Keys = opts.keys_mode or "Numbers", ShowNumbers = opts.show_numbers ~= false, },
+        dialog_error = false, opts = opts,
+    }
+    CLIENT = opts.client ~= false
+    SERVER = not CLIENT
+
+    Hook = {
+        HookMethodType = { Before = 1, After = 2, },
+        Add = function(event, name, fn)
+            world.hooks[event] = world.hooks[event] or {}
+            world.hooks[event][name] = fn
+        end,
+        Patch = function(id, class, method_name, fn, kind)
+            if opts.patch_fails then error("patch failed") end
+            world.patches[id] = { class = class, method = method_name, fn = fn, kind = kind, }
+        end,
+    }
+    Timer = { GetTime = function() return world.clock end, }
+
+    local statics = {
+        ["Barotrauma.ConversationAction"] = object("Barotrauma.ConversationAction", {}, {
+            IsDialogOpen = function()
+                if world.dialog_error then error("IsDialogOpen failed") end
+                for _, box in ipairs(world.boxes) do
+                    local data = box.UserData
+                    if data == "ConversationAction" then return true end
+                    if type(data) == "table" and data.First == "ConversationAction" then return true end
+                end
+                return false
+            end,
+        }),
+        ["Barotrauma.CrewManager"] = object("Barotrauma.CrewManager", {}, {
+            IsCommandInterfaceOpen = function() return world.command end,
+        }),
+    }
+    LuaUserData = {
+        CreateStatic = function(name)
+            local static = statics[name]
+            if static == nil then error("no type " .. name) end
+            return static
+        end,
+        RegisterType = function(name) return { Type = name, } end,
+        MakePropertyAccessible = function(descriptor, property)
+            if opts.unlock_fails then error("cannot unlock") end
+            if descriptor.Type ~= "Barotrauma.GUIMessageBox" or property ~= "Buttons" then
+                error("no property " .. tostring(property))
+            end
+            world.accessible[descriptor.Type .. "." .. property] = true
+        end,
+    }
+
+    -- Keys and InputType values are typed userdata, so KeyHit picks its Keys or InputType overload.
+    local keys, key_names = {}, {}
+    for number, name in ipairs(KEY_NAMES) do
+        keys[name] = enum_value("Microsoft.Xna.Framework.Input.Keys", name, number)
+        key_names[keys[name]] = name
+    end
+    Keys = object("Microsoft.Xna.Framework.Input.Keys", keys)
+    -- InputType: the interact key (Use, E by default) and Select (the primary mouse button).
+    local inputs = { Use = enum_value("Barotrauma.InputType", "Use", 1),
+        Select = enum_value("Barotrauma.InputType", "Select", 2), }
+    for name, value in pairs(inputs) do key_names[value] = name end
+    InputType = object("Barotrauma.InputType", opts.no_input_type and { Select = inputs.Select, } or inputs)
+    PlayerInput = object("Barotrauma.PlayerInput", {
+        KeyHit = function(key)
+            local name = key_names[key]
+            if name == nil then error("KeyHit: no overload takes " .. tostring(key)) end
+            if name == "Use" and opts.interact_fails then error("cannot read InputType.Use") end
+            return world.hits[name] == true
+        end,
+        IsAltDown = function() return world.alt end,
+    })
+    SoundPlayer = object("Barotrauma.SoundPlayer", {
+        PlayUISound = function(sound)
+            if sound == nil then error("no sound") end
+            world.sounds = world.sounds + 1
+        end,
+    })
+    Vector2 = function(x, y) return object("Microsoft.Xna.Framework.Vector2", { X = x, Y = y, }) end
+
+    local message_box = {}
+    setmetatable(message_box, {
+        -- new GUIMessageBox(header, text): a Default box with one OK button, whose OnEnterPressed is a C# closure
+        -- that clicks Buttons[0] with its own UserData (GUIMessageBox.cs:136-144).
+        __call = function(_, header, text)
+            if opts.relay_fails then error("cannot make a message box") end
+            if type(header) ~= "string" or type(text) ~= "string" then error("bad message box texts") end
+            local buttons = {}
+            local box, values = new_message_box(MESSAGE_BOX_TYPE.Default, nil)
+            values.Buttons = buttons
+            local ok_button = new_button(box)
+            buttons[1] = ok_button
+            world.handlers[ok_button] = function()
+                box.Close()
+                return true
+            end
+            local function enter()
+                local current = values.Buttons
+                local first = current[1]
+                if first == nil then error("ArgumentOutOfRangeException: Buttons[0]") end
+                return world.handlers[first](first, first.UserData, true)
+            end
+            if opts.no_enter then
+                values.OnEnterPressed = NIL
+            elseif opts.enter_as_delegate then
+                values.OnEnterPressed = { Invoke = function() return enter() end, }
+            else
+                values.OnEnterPressed = enter
+            end
+            -- Assigning a Lua table converts it to a new C# List.
+            local mt = getmetatable(box)
+            local old_newindex = mt.__newindex
+            mt.__newindex = function(t, key, value)
+                old_newindex(t, key, value)
+                if key == "Buttons" then values.Buttons = clr_list(value) end
+            end
+            local old_index = mt.__index
+            mt.__index = function(t, key)
+                if key == "Buttons" then return clr_list(values.Buttons) end
+                return old_index(t, key)
+            end
+            world.relays[#world.relays + 1] = box
+            return box
+        end,
+        __index = function(_, key)
+            if key == "MessageBoxes" then return clr_list(world.boxes) end
+            if key == "Type" then
+                if opts.no_box_type then error("cannot access field Type of GUIMessageBox") end
+                return MESSAGE_BOX_TYPE_STATIC
+            end
+            error("cannot access field " .. tostring(key) .. " of GUIMessageBox")
+        end,
+    })
+
+    local rect_static = {}
+    setmetatable(rect_static, {
+        __call = function(_, size, parent, anchor, pivot)
+            local rect = rect_transform(parent)
+            rawset(rect, "_size", size)
+            rawset(rect, "_anchor", anchor)
+            rawset(rect, "_pivot", pivot)
+            return rect
+        end,
+    })
+    local text_static = {}
+    setmetatable(text_static, {
+        __call = function(_, rect, text, _, _, alignment)
+            if opts.label_fails then error("cannot make a text block") end
+            local parent = rect.Parent
+            local owner
+            for comp in pairs(world.kids) do
+                if comp.RectTransform == parent then owner = comp end
+            end
+            if owner == nil then error("text block with no parent") end
+            local block = new_component("Barotrauma.GUITextBlock", owner, { Text = text, })
+            rawset(block, "_rect", rect)
+            rawset(block, "_alignment", alignment)
+            world.labels_made = world.labels_made + 1
+            return block
+        end,
+    })
+    local gui_static = object("Barotrauma.GUI", {
+        KeyboardDispatcher = object("EventInput.KeyboardDispatcher", {}, {
+            Subscriber = function() return world.subscriber end,
+        }),
+    }, {
+        PauseMenuOpen = function() return world.pause end,
+        SettingsMenuOpen = function() return world.settings_menu end,
+    })
+    GUI = {
+        GUI = gui_static,
+        MessageBox = message_box,
+        RectTransform = rect_static,
+        TextBlock = text_static,
+        Anchor = { CenterLeft = 3, },
+        Pivot = { CenterRight = 5, },
+        Alignment = { Center = 0, },
+    }
+
+    SettingBase = { Boolean = "bool", String = "string", }
+    SettingList = { String = "liststring", }
+    local wanted_kind = { Keys = "liststring", ShowNumbers = "bool", }
+    ConfigService = {
+        TryGetConfig = function(kind, package, name)
+            if package ~= PACKAGE then return false, nil end
+            if opts.no_settings or wanted_kind[name] ~= kind then return false, nil end
+            return true, object("SettingEntry", {}, { Value = function() return world.settings[name] end, })
+        end,
+    }
+end
+
+-- Test helpers -----------------------------------------------------------------------------------------------------
+
+local function load_mod()
+    print = function(line) world.printed[#world.printed + 1] = tostring(line) end
+    local chunk = assert(loadfile(MOD_FILE))
+    local ok, mod = pcall(chunk, MOD_DIR, { Package = PACKAGE, })
+    print = real_print
+    if not ok then error(mod, 0) end
+    return mod
+end
+
+local function printed_count(text)
+    local n = 0
+    for _, line in ipairs(world.printed) do
+        if string.find(line, text, 1, true) then n = n + 1 end
+    end
+    return n
+end
+
+local function fire_think()
+    print = function(line) world.printed[#world.printed + 1] = tostring(line) end
+    for _, fn in pairs(world.hooks.think or {}) do fn() end
+    print = real_print
+end
+
+local function fire(event)
+    print = function(line) world.printed[#world.printed + 1] = tostring(line) end
+    for _, fn in pairs(world.hooks[event] or {}) do fn() end
+    print = real_print
+end
+
+-- CharacterInventory.UpdateSlotInput behind the patch: true when a hotbar item was used (the patch let it run and a
+-- number-row key was hit).
+local function run_hotbar()
+    local patch = world.patches["NumberKeyReplies.hotbar"]
+    local ptable = object("ParameterTable", { PreventExecution = false, })
+    if patch ~= nil then
+        print = function(line) world.printed[#world.printed + 1] = tostring(line) end
+        patch.fn(object("Barotrauma.CharacterInventory", {}), ptable)
+        print = real_print
+    end
+    if ptable.PreventExecution then return false end
+    world.hotbar_runs = world.hotbar_runs + 1
+    for d = 0, 9 do
+        if world.hits["D" .. d] then
+            world.hotbar_uses = world.hotbar_uses + 1
+            return true
+        end
+    end
+    return false
+end
+
+-- One game tick: the keys hit this tick, then the hotbar and think in the game's order (or think first).
+local function tick(keys, think_first)
+    world.clock = world.clock + 1 / 60
+    world.hits = {}
+    for _, key in ipairs(keys or {}) do world.hits[key] = true end
+    local used
+    if think_first then
+        fire_think()
+        used = run_hotbar()
+    else
+        used = run_hotbar()
+        fire_think()
+    end
+    world.hits = {}
+    return used
+end
+
+local function idle(seconds)
+    for _ = 1, math.floor(seconds * 60 + 0.5) do tick() end
+end
+
+-- The player talks to someone: the interact key, then the conversation opens (a talk the player asked for).
+local function talk(opts)
+    tick({ "Use", })
+    return create_dialog(opts)
+end
+
+-- The mouse clicks a reply: the game runs its handler with its own CLR UserData.
+local function mouse_click(button)
+    return world.handlers[button](button, button.UserData, true)
+end
+
+local function options(n)
+    local out = {}
+    for i = 1, n do out[i] = "Option " .. i end
+    return out
+end
+
+local function label_of(button)
+    return find_child(button, "NumberKeyReplies.label", false)
+end
+
+local function count_labels(button)
+    local n = 0
+    for _, kid in ipairs(world.kids[button]) do
+        if kid.UserData == "NumberKeyReplies.label" then n = n + 1 end
+    end
+    return n
+end
+
+-- Tests ------------------------------------------------------------------------------------------------------------
+
+test("a client load adds the think and round end hooks and the hotbar patch", function()
+    reset_stubs()
+    local mod = load_mod()
+    check("think hook", world.hooks.think ~= nil and world.hooks.think["NumberKeyReplies.think"] ~= nil)
+    check("roundEnd hook", world.hooks.roundEnd ~= nil and world.hooks.roundEnd["NumberKeyReplies.roundEnd"] ~= nil)
+    local patch = world.patches["NumberKeyReplies.hotbar"]
+    check("patch added", patch ~= nil)
+    eq("patched class", patch and patch.class, "Barotrauma.CharacterInventory")
+    eq("patched method", patch and patch.method, "UpdateSlotInput")
+    eq("patch runs before", patch and patch.kind, Hook.HookMethodType.Before)
+    eq("loaded line", printed_count("[Number Key Replies] loaded (v0.1.0)."), 1)
+    check("on", mod.enabled == true)
+    check("Buttons made settable", world.accessible["Barotrauma.GUIMessageBox.Buttons"] == true)
+    eq("no relay before a conversation", #world.relays, 0)
+end)
+
+test("a server load adds nothing", function()
+    reset_stubs({ client = false, })
+    load_mod()
+    eq("no hooks", next(world.hooks), nil)
+    eq("no patches", next(world.patches), nil)
+end)
+
+test("the second reply's key picks the second reply, with its own index (single player)", function()
+    reset_stubs()
+    local mod = load_mod()
+    local _, buttons = talk({ options = options(3), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    local used = tick({ "D2", })
+    eq("one pick", #world.selected, 1)
+    eq("option index 1 reaches the handler", world.selected[1], 1)
+    eq("the second button was clicked", world.clicked[1], buttons[2])
+    check("the hotbar did not use slot 2", not used)
+    eq("one relay", #world.relays, 1)
+    check("relay closed", world.relays[1].Closed == true)
+    check("relay not in MessageBoxes", not is_open(world.relays[1]))
+    eq("relay Buttons emptied", #world.relays[1].Buttons, 0)
+    eq("click sound", world.sounds, 1)
+    check("answered buttons are not focusable", buttons[1].CanBeFocused == false and buttons[2].CanBeFocused == false)
+    eq("hotbar works on the next tick", tick({ "D3", }), true)
+    eq("still one pick", #world.selected, 1)
+end)
+
+test("the multiplayer form (UserData a Pair) sends the picked index", function()
+    reset_stubs()
+    local mod = load_mod()
+    talk({ options = options(2), action_id = 7, })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "D2", })
+    eq("one answer sent", #world.sent, 1)
+    eq("action id", world.sent[1] and world.sent[1].id, 7)
+    eq("option 1 sent", world.sent[1] and world.sent[1].option, 1)
+    eq("no single-player pick", #world.selected, 0)
+end)
+
+test("the numpad picks in Numbers mode, and 0 picks the tenth reply", function()
+    reset_stubs()
+    local mod = load_mod()
+    local _, buttons = talk({ options = options(10), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "NumPad0", })
+    eq("tenth reply", world.selected[1], 9)
+    eq("tenth button", world.clicked[1], buttons[10])
+end)
+
+test("a key on the number row picks 0 (tenth reply)", function()
+    reset_stubs()
+    local mod = load_mod()
+    talk({ options = options(10), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "D0", })
+    eq("tenth reply", world.selected[1], 9)
+end)
+
+test("a new reply waits REPLY_DELAY: the keys do not pick and the hotbar works meanwhile", function()
+    reset_stubs()
+    local mod = load_mod()
+    eq("delay", mod.REPLY_DELAY, 0.5)
+    talk({ options = options(3), })
+    tick()
+    idle(0.3)
+    eq("hotbar used during the delay", tick({ "D1", }), true)
+    eq("no pick during the delay", #world.selected, 0)
+    check("not armed during the delay", mod.armed == false)
+    idle(0.3)
+    eq("hotbar blocked after the delay", tick({ "D1", }), false)
+    eq("pick after the delay", world.selected[1], 0)
+end)
+
+test("while replies are armed, any number-row key skips the hotbar (Numbers)", function()
+    reset_stubs()
+    local mod = load_mod()
+    talk({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    eq("key 5 with two replies: hotbar skipped", tick({ "D5", }), false)
+    eq("key 5 picks nothing", #world.selected, 0)
+    eq("NumPad5 picks nothing", (function() tick({ "NumPad5", }) return #world.selected end)(), 0)
+end)
+
+test("the hotbar is skipped for the rest of the tick in which a key picked (think runs first)", function()
+    reset_stubs()
+    local mod = load_mod()
+    talk({ options = options(2), })
+    tick(nil, true)
+    idle(mod.REPLY_DELAY + 0.1)
+    eq("pick tick: hotbar after think is skipped", tick({ "D1", }, true), false)
+    eq("picked", world.selected[1], 0)
+    eq("next tick: hotbar works", tick({ "D2", }, true), true)
+    eq("one pick only", #world.selected, 1)
+end)
+
+test("the tick the replies arm, a key goes to the hotbar, not to both (patch first)", function()
+    reset_stubs()
+    local mod = load_mod()
+    talk({ options = options(2), })
+    tick()
+    -- Run until the tick whose think arms the replies; press on exactly that tick.
+    local used
+    for _ = 1, 120 do
+        local before = mod.armed
+        used = tick({ "D1", })
+        if not before and mod.armed then break end
+        if #world.selected > 0 then break end
+    end
+    check("hotbar used on the arming tick", used == true)
+    eq("not also picked", #world.selected, 0)
+end)
+
+test("NumPad1 on the arming tick does not pick", function()
+    reset_stubs()
+    local mod = load_mod()
+    talk({ options = options(2), })
+    tick()
+    local armed_now = false
+    for _ = 1, 120 do
+        tick({ "NumPad1", })
+        if mod.armed then
+            armed_now = true
+            break
+        end
+    end
+    check("armed", armed_now)
+    eq("no pick on the arming tick", #world.selected, 0)
+    tick({ "NumPad1", })
+    eq("picks on the next tick", world.selected[1], 0)
+end)
+
+test("a continued conversation: answered buttons above live ones are skipped", function()
+    reset_stubs()
+    local mod = load_mod()
+    local box, first = talk({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "D1", })
+    eq("first step answered", world.clicked[1], first[1])
+    local box2, second = create_dialog({ options = options(3), })
+    eq("same box", box2, box)
+    tick()
+    eq("new replies wait again", tick({ "D2", }), true)
+    eq("no pick during the new delay", #world.clicked, 1)
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "D2", })
+    eq("the new second reply", world.clicked[2], second[2])
+    eq("index 1", world.selected[2], 1)
+end)
+
+test("a continued multiplayer conversation updates the Pair and still picks the new replies", function()
+    reset_stubs()
+    local mod = load_mod()
+    talk({ options = options(2), action_id = 3, })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "D2", })
+    local _, second = create_dialog({ options = options(2), action_id = 4, })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "D1", })
+    eq("two answers", #world.sent, 2)
+    eq("second answer id", world.sent[2] and world.sent[2].id, 4)
+    eq("second answer option", world.sent[2] and world.sent[2].option, 0)
+    eq("new first button", world.clicked[2], second[1])
+end)
+
+test("an answered conversation with no new replies: nothing happens and the hotbar works", function()
+    reset_stubs()
+    local mod = load_mod()
+    talk({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "D1", })
+    idle(1)
+    eq("hotbar works", tick({ "D2", }), true)
+    eq("one pick", #world.selected, 1)
+    check("not armed", mod.armed == false)
+end)
+
+test("a closing reply: the box closes and the hotbar works", function()
+    reset_stubs()
+    local mod = load_mod()
+    local _, buttons = talk({ options = options(2), closing = { 1, }, })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "D2", })
+    eq("picked", world.selected[1], 1)
+    for i, button in ipairs(buttons) do
+        check("number hidden right after the pick " .. i, label_of(button) ~= nil and label_of(button).Visible == false)
+    end
+    eq("hotbar works while it closes", tick({ "D1", }), true)
+    finish_closing()
+    eq("hotbar works after it closed", tick({ "D1", }), true)
+    eq("one pick", #world.selected, 1)
+end)
+
+test("a closing reply clicked with the mouse: the numbers go on the next tick", function()
+    reset_stubs()
+    local mod = load_mod()
+    local _, buttons = talk({ options = options(2), closing = { 0, }, })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    check("numbers shown", label_of(buttons[1]) ~= nil and label_of(buttons[1]).Visible == true)
+    mouse_click(buttons[1])
+    tick()
+    for i, button in ipairs(buttons) do
+        check("number hidden " .. i, label_of(button).Visible == false)
+    end
+end)
+
+test("a conversation with only a continue button: the keys do nothing", function()
+    reset_stubs()
+    local mod = load_mod()
+    talk({ options = {}, })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    eq("hotbar works", tick({ "D1", }), true)
+    eq("nothing clicked", #world.clicked, 0)
+    eq("no relay made", #world.relays, 0)
+end)
+
+test("AltNumbers: the number row picks only with Alt held, the numpad always, the hotbar otherwise", function()
+    reset_stubs({ keys_mode = "AltNumbers", })
+    local mod = load_mod()
+    talk({ options = options(3), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    eq("no Alt: hotbar used", tick({ "D1", }), true)
+    eq("no Alt: no pick", #world.selected, 0)
+    world.alt = true
+    tick()
+    eq("Alt held: hotbar skipped", tick({ "D2", }), false)
+    eq("Alt held: second reply", world.selected[1], 1)
+    world.alt = false
+    local _, more = create_dialog({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "NumPad2", })
+    eq("numpad without Alt", world.clicked[2], more[2])
+end)
+
+test("Numpad: the number row stays with the hotbar", function()
+    reset_stubs({ keys_mode = "Numpad", })
+    local mod = load_mod()
+    talk({ options = options(3), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    eq("number row: hotbar used", tick({ "D1", }), true)
+    eq("number row: no pick", #world.selected, 0)
+    world.alt = true
+    eq("even with Alt", tick({ "D1", }), true)
+    tick({ "NumPad3", })
+    eq("numpad picks", world.selected[1], 2)
+end)
+
+test("the Keys setting is read live, and an unknown value means Numbers", function()
+    reset_stubs()
+    local mod = load_mod()
+    talk({ options = options(3), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    world.settings.Keys = "Numpad"
+    tick()
+    eq("switched to Numpad: hotbar used", tick({ "D1", }), true)
+    world.settings.Keys = "Bogus"
+    tick()
+    eq("unknown: Numbers", tick({ "D1", }), false)
+    eq("picked", world.selected[1], 0)
+end)
+
+test("missing settings: Numbers and numbers shown", function()
+    reset_stubs({ no_settings = true, })
+    local mod = load_mod()
+    local _, buttons = talk({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    check("label shown", label_of(buttons[1]) ~= nil)
+    eq("hotbar skipped", tick({ "D1", }), false)
+    eq("picked", world.selected[1], 0)
+    eq("console says so", printed_count("setting Keys not found"), 1)
+end)
+
+local BLOCKERS = {
+    { "typing", function() world.subscriber = {} end, },
+    { "the command menu", function() world.command = true end, },
+    { "the pause menu", function() world.pause = true end, },
+    { "the settings menu", function() world.settings_menu = true end, },
+    { "a message box over the conversation", function() new_message_box(MESSAGE_BOX_TYPE.Default, nil) end, },
+    { "a message box opened before the conversation", function()
+        local box = new_message_box(MESSAGE_BOX_TYPE.Warning, nil)
+        table.remove(world.boxes)
+        table.insert(world.boxes, 1, box)
+    end, },
+    { "a round summary over the conversation", function()
+        local summary = new_component("Barotrauma.GUIFrame", nil)
+        world.boxes[#world.boxes + 1] = summary
+    end, },
+}
+
+for _, blocker in ipairs(BLOCKERS) do
+    test("keys do nothing and the hotbar works while " .. blocker[1], function()
+        reset_stubs()
+        local mod = load_mod()
+        talk({ options = options(2), })
+        tick()
+        idle(mod.REPLY_DELAY + 0.1)
+        blocker[2]()
+        tick()
+        eq("hotbar used", tick({ "D1", }), true)
+        eq("numpad does nothing", (function() tick({ "NumPad1", }) return #world.selected end)(), 0)
+        eq("no pick", #world.selected, 0)
+        eq("no error logged", printed_count("error"), 0)
+    end)
+end
+
+test("in-game notifications, votes and hints over the conversation do not stop the keys", function()
+    reset_stubs()
+    local mod = load_mod()
+    talk({ options = options(2), })
+    new_message_box(MESSAGE_BOX_TYPE.InGame, nil)
+    new_message_box(MESSAGE_BOX_TYPE.Vote, nil)
+    new_message_box(MESSAGE_BOX_TYPE.Hint, nil)
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    eq("hotbar skipped", tick({ "D2", }), false)
+    eq("picked", world.selected[1], 1)
+end)
+
+test("a conversation queued behind an in-game notification is not shown: no pick until it is", function()
+    reset_stubs()
+    local mod = load_mod()
+    local notice = new_message_box(MESSAGE_BOX_TYPE.InGame, nil)
+    local _, buttons = talk({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 1)
+    eq("hotbar used while queued", tick({ "D2", }), true)
+    eq("no pick while queued", #world.selected, 0)
+    check("no label while queued", label_of(buttons[1]) == nil)
+    notice.Close()
+    finish_closing()
+    tick()
+    eq("a full delay once shown", tick({ "D2", }), true)
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "D2", })
+    eq("picked once shown", world.selected[1], 1)
+end)
+
+test("a new conversation box opened while the last one slides out waits until it is shown", function()
+    reset_stubs()
+    local mod = load_mod()
+    local old = talk({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    local box, buttons = create_dialog({ options = options(3), new_sprite = true, })
+    check("a new box", box ~= old)
+    check("the old box is still in MessageBoxes", is_open(old))
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    eq("hotbar used while the old box slides out", tick({ "D3", }), true)
+    eq("no pick", #world.selected, 0)
+    finish_closing()
+    tick()
+    eq("a full delay once shown", tick({ "D3", }), true)
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "D3", })
+    eq("picked the new third reply", world.clicked[1], buttons[3])
+end)
+
+test("each live reply shows its key, once, and answered ones never do", function()
+    reset_stubs()
+    local mod = load_mod()
+    local _, first = talk({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY - 0.1)
+    eq("no numbers during the wait", world.labels_made, 0)
+    idle(0.2)
+    check("armed", mod.armed == true)
+    for i, button in ipairs(first) do
+        local label = label_of(button)
+        check("label " .. i, label ~= nil)
+        if label ~= nil then
+            eq("label text " .. i, label.Text, tostring(i))
+            check("not focusable " .. i, label.CanBeFocused == false)
+            check("ignores layout " .. i, label.IgnoreLayoutGroups == true)
+            local rect = rawget(label, "_rect")
+            eq("left of the button " .. i, rawget(rect, "_anchor"), GUI.Anchor.CenterLeft)
+            eq("right edge on the button's left edge " .. i, rawget(rect, "_pivot"), GUI.Pivot.CenterRight)
+            eq("in the margin " .. i, rawget(rect, "_size").X, mod.LABEL_WIDTH)
+        end
+    end
+    world.subscriber = {}
+    idle(0.2)
+    for i, button in ipairs(first) do
+        check("kept while typing " .. i, label_of(button) ~= nil and label_of(button).Visible == true)
+    end
+    world.subscriber = nil
+    tick()
+    tick({ "D1", })
+    for i, button in ipairs(first) do
+        check("hidden right after the pick " .. i, label_of(button) ~= nil and label_of(button).Visible == false)
+    end
+    local _, second = create_dialog({ options = options(3), })
+    tick()
+    idle(1)
+    eq("labels made", world.labels_made, 5)
+    for i, button in ipairs(second) do
+        eq("one label " .. i, count_labels(button), 1)
+        check("shown " .. i, label_of(button) ~= nil and label_of(button).Visible == true)
+    end
+    for i, button in ipairs(first) do eq("still one old label " .. i, count_labels(button), 1) end
+end)
+
+test("ShowNumbers off: no labels, the keys still work", function()
+    reset_stubs({ show_numbers = false, })
+    local mod = load_mod()
+    local _, buttons = talk({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    eq("no labels", world.labels_made, 0)
+    check("no label child", label_of(buttons[1]) == nil)
+    tick({ "D2", })
+    eq("picked", world.selected[1], 1)
+end)
+
+test("a label failure is logged once and the keys go on working", function()
+    reset_stubs({ label_fails = true, })
+    local mod = load_mod()
+    talk({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "D2", })
+    eq("picked", world.selected[1], 1)
+    create_dialog({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "D1", })
+    eq("picked again", world.selected[2], 0)
+    eq("logged once", printed_count("could not show the number keys"), 1)
+end)
+
+test("cl_reloadlua: the hook and patch replace themselves, no second label", function()
+    reset_stubs()
+    load_mod()
+    local _, buttons = talk({ options = options(2), })
+    tick()
+    idle(0.6)
+    local mod = load_mod()
+    local n = 0
+    for _ in pairs(world.hooks.think) do n = n + 1 end
+    eq("one think hook", n, 1)
+    n = 0
+    for _ in pairs(world.patches) do n = n + 1 end
+    eq("one patch", n, 1)
+    tick()
+    -- The reloaded mod first sees the box now, with no interact key in the window: a pop-up.
+    idle(mod.POPUP_DELAY + 0.1)
+    for i, button in ipairs(buttons) do eq("one label " .. i, count_labels(button), 1) end
+    tick({ "D2", })
+    eq("picked after reload", world.selected[1], 1)
+end)
+
+test("the relay is made once and reused", function()
+    reset_stubs()
+    local mod = load_mod()
+    talk({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "D1", })
+    create_dialog({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "D2", })
+    eq("two picks", #world.selected, 2)
+    eq("second pick index", world.selected[2], 1)
+    eq("one relay", #world.relays, 1)
+end)
+
+test("OnEnterPressed read as a delegate userdata: its Invoke is called", function()
+    reset_stubs({ enter_as_delegate = true, })
+    local mod = load_mod()
+    talk({ options = options(3), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "D3", })
+    eq("third reply", world.selected[1], 2)
+end)
+
+local RELAY_FAILURES = {
+    { "the relay box cannot be made", { relay_fails = true, }, },
+    { "the relay has no OnEnterPressed", { no_enter = true, }, },
+    { "Buttons cannot be made settable", { unlock_fails = true, }, },
+    { "the hotbar cannot be patched", { patch_fails = true, }, },
+    { "GUI.MessageBox.Type cannot be read", { no_box_type = true, }, },
+}
+
+for _, case in ipairs(RELAY_FAILURES) do
+    test("the mod turns off with one console line when " .. case[1], function()
+        reset_stubs(case[2])
+        local mod = load_mod()
+        talk({ options = options(2), })
+        tick()
+        idle(mod.REPLY_DELAY + 0.1)
+        eq("hotbar used", tick({ "D1", }), true)
+        tick({ "NumPad1", })
+        eq("no pick", #world.selected, 0)
+        check("off", mod.enabled == false)
+        eq("one line", printed_count("is off until the next load"), 1)
+        for _, box in ipairs(world.relays) do check("no relay box left open", not is_open(box)) end
+    end)
+end
+
+test("think errors are logged once and leave the hotbar working", function()
+    reset_stubs()
+    local mod = load_mod()
+    talk({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    world.dialog_error = true
+    tick()
+    tick()
+    eq("hotbar used", tick({ "D1", }), true)
+    eq("no pick", #world.selected, 0)
+    eq("logged once", printed_count("conversation check error"), 1)
+end)
+
+test("the reply list is read again only when it changed", function()
+    reset_stubs()
+    local mod = load_mod()
+    talk({ options = options(2), })
+    tick()
+    eq("one scan", world.scans, 1)
+    idle(mod.REPLY_DELAY + 1)
+    eq("still one scan", world.scans, 1)
+    tick({ "D1", })
+    tick()
+    eq("a scan after the answer", world.scans, 2)
+    idle(1)
+    eq("none while nothing changes", world.scans, 2)
+    create_dialog({ options = options(2), })
+    tick()
+    eq("a scan for the new step", world.scans, 3)
+end)
+
+test("round end forgets the conversation: the hotbar works and a new delay runs", function()
+    reset_stubs()
+    local mod = load_mod()
+    talk({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    check("armed", mod.armed == true)
+    fire("roundEnd")
+    check("not armed", mod.armed == false)
+    eq("hotbar used", tick({ "D1", }), true)
+    eq("no pick", #world.selected, 0)
+    eq("waits again", tick({ "D1", }), true)
+    -- The interact key is forgotten too: the box is a pop-up now.
+    idle(mod.REPLY_DELAY + 0.1)
+    eq("still waiting as a pop-up", tick({ "D1", }), true)
+    idle(mod.POPUP_DELAY + 0.1)
+    tick({ "D1", })
+    eq("picks after the pop-up wait", world.selected[1], 0)
+end)
+
+test("nothing happens with no conversation open", function()
+    reset_stubs()
+    load_mod()
+    new_message_box(MESSAGE_BOX_TYPE.Default, nil)
+    idle(1)
+    eq("hotbar used", tick({ "D1", }), true)
+    eq("no relay", #world.relays, 0)
+    eq("no scans", world.scans, 0)
+end)
+
+test("message box types and keys are typed values, never numbers, and the conversation is still found", function()
+    reset_stubs()
+    local mod = load_mod()
+    for number, name in ipairs({ "Default", "InGame", "Vote", "Hint", "Tutorial", "Warning", }) do
+        check(name .. " is not its number", GUI.MessageBox.Type[name] ~= number - 1)
+    end
+    check("Keys.D1 is not a number", type(Keys.D1) ~= "number" and Keys.D1 ~= 1)
+    check("KeyHit refuses a number", not pcall(PlayerInput.KeyHit, 1))
+    talk({ options = options(2), })
+    new_message_box(MESSAGE_BOX_TYPE.Vote, nil)
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    check("armed", mod.armed == true)
+    tick({ "D2", })
+    eq("picked", world.selected[1], 1)
+end)
+
+test("only replies 1 to 10 get a number", function()
+    reset_stubs()
+    local mod = load_mod()
+    local _, buttons = talk({ options = options(12), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    eq("tenth shows 0", label_of(buttons[10]) and label_of(buttons[10]).Text, "0")
+    check("no number on 11", label_of(buttons[11]) == nil)
+    check("no number on 12", label_of(buttons[12]) == nil)
+    eq("ten labels", world.labels_made, 10)
+end)
+
+test("ShowNumbers turned off and on mid-conversation changes the shown replies", function()
+    reset_stubs()
+    local mod = load_mod()
+    local _, buttons = talk({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    check("shown", label_of(buttons[1]).Visible == true)
+    world.settings.ShowNumbers = false
+    tick()
+    check("hidden when turned off", label_of(buttons[1]).Visible == false and label_of(buttons[2]).Visible == false)
+    world.settings.ShowNumbers = true
+    tick()
+    check("shown when turned on", label_of(buttons[1]).Visible == true and label_of(buttons[2]).Visible == true)
+end)
+
+test("a pop-up: a number-row key at 1.0 s goes to the hotbar, every hit restarts the wait, 2 s quiet arms it",
+    function()
+    reset_stubs()
+    local mod = load_mod()
+    eq("pop-up wait", mod.POPUP_DELAY, 2)
+    local _, buttons = create_dialog({ options = options(3), })
+    tick()
+    idle(1.0)
+    eq("hotbar used at 1.0 s", tick({ "D1", }), true)
+    eq("no pick at 1.0 s", #world.selected, 0)
+    for _ = 1, 4 do
+        idle(1.5)
+        eq("hotbar used while mashing", tick({ "D2", }), true)
+        check("still unarmed", mod.armed == false)
+    end
+    idle(1.5)
+    eq("D9 (no such reply) also restarts", tick({ "D9", }), true)
+    idle(1.9)
+    check("not armed after 1.9 s quiet", mod.armed == false)
+    check("no numbers while waiting", label_of(buttons[1]) == nil)
+    idle(0.2)
+    check("armed after 2 s quiet", mod.armed == true)
+    eq("hotbar skipped once armed", tick({ "D3", }), false)
+    eq("third reply", world.selected[1], 2)
+    eq("only that pick", #world.selected, 1)
+end)
+
+test("a pop-up: the numpad obeys the wait but does not restart it", function()
+    reset_stubs()
+    local mod = load_mod()
+    create_dialog({ options = options(2), })
+    tick()
+    idle(1.0)
+    tick({ "NumPad1", })
+    eq("no pick during the wait", #world.selected, 0)
+    idle(1.0)
+    check("armed 2 s after it appeared", mod.armed == true)
+    tick({ "NumPad2", })
+    eq("numpad picks once armed", world.selected[1], 1)
+end)
+
+test("interact, then a box 1.5 s later: asked for (0.5 s wait, no restarts)", function()
+    reset_stubs()
+    local mod = load_mod()
+    tick({ "Use", })
+    idle(1.5)
+    create_dialog({ options = options(2), })
+    tick()
+    idle(0.2)
+    eq("a key during the wait uses the hotbar", tick({ "D1", }), true)
+    idle(0.35)
+    check("armed 0.5 s after it appeared, not restarted", mod.armed == true)
+    tick({ "D2", })
+    eq("picked", world.selected[1], 1)
+end)
+
+test("interact 2.5 s before the box: a pop-up", function()
+    reset_stubs()
+    local mod = load_mod()
+    tick({ "Use", })
+    idle(2.5)
+    create_dialog({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    check("not armed after 0.6 s", mod.armed == false)
+    eq("hotbar used", tick({ "D1", }), true)
+    eq("no pick", #world.selected, 0)
+end)
+
+test("a pop-up answered by mouse or key: its continuation is asked for; an unanswered one is not", function()
+    reset_stubs()
+    local mod = load_mod()
+    local box, first = create_dialog({ options = options(2), })
+    tick()
+    idle(mod.POPUP_DELAY + 0.1)
+    mouse_click(first[2])
+    tick()
+    local _, second = create_dialog({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    check("mouse answer: armed after 0.5 s", mod.armed == true)
+    tick({ "D2", })
+    eq("picked in the continuation", world.clicked[2], second[2])
+    local box3, third = create_dialog({ options = options(2), })
+    eq("same box", box3, box)
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    check("key answer: armed after 0.5 s", mod.armed == true)
+    -- Continued again before the player answers: not a continuation of an answer.
+    local _, fourth = create_dialog({ options = options(2), })
+    check("third set disabled unanswered", third[1].CanBeFocused == false)
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    check("still asked for: the box was answered before", mod.armed == true)
+    check("fourth live", fourth[1].CanBeFocused == true)
+end)
+
+test("a multiplayer pop-up answered by mouse: its continuation is asked for", function()
+    reset_stubs()
+    local mod = load_mod()
+    local _, first = create_dialog({ options = options(2), action_id = 1, })
+    tick()
+    idle(mod.POPUP_DELAY + 0.1)
+    mouse_click(first[1])
+    tick()
+    create_dialog({ options = options(2), action_id = 2, })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    check("armed after 0.5 s", mod.armed == true)
+end)
+
+test("an answered pop-up going on in a new box (new event sprite) is asked for", function()
+    reset_stubs()
+    local mod = load_mod()
+    local _, first = create_dialog({ options = options(2), })
+    tick()
+    idle(mod.POPUP_DELAY + 0.1)
+    mouse_click(first[1])
+    tick()
+    local box = create_dialog({ options = options(2), new_sprite = true, })
+    tick()
+    idle(0.4)
+    finish_closing()
+    tick()
+    check("the new box is shown", box.Closed == false)
+    idle(mod.REPLY_DELAY + 0.1)
+    check("armed after 0.5 s", mod.armed == true)
+end)
+
+test("a pop-up continued before any answer stays a pop-up", function()
+    reset_stubs()
+    local mod = load_mod()
+    create_dialog({ options = options(2), })
+    tick()
+    idle(0.5)
+    create_dialog({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    check("not armed after 0.6 s", mod.armed == false)
+    idle(mod.POPUP_DELAY)
+    check("armed after the pop-up wait", mod.armed == true)
+end)
+
+test("after a talk ends, a later unrelated conversation is a pop-up again", function()
+    reset_stubs()
+    local mod = load_mod()
+    talk({ options = options(2), closing = { 0, }, })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "D1", })
+    eq("picked", world.selected[1], 0)
+    idle(0.1)
+    finish_closing()
+    idle(5)
+    create_dialog({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    check("not armed after 0.6 s", mod.armed == false)
+    eq("hotbar used", tick({ "D1", }), true)
+    eq("no second pick", #world.selected, 1)
+end)
+
+local INTERACT_FAILURES = {
+    { "the interact key cannot be read", { interact_fails = true, }, },
+    { "InputType.Use is missing", { no_input_type = true, }, },
+}
+
+for _, case in ipairs(INTERACT_FAILURES) do
+    test("when " .. case[1] .. ": logged once, every conversation is a pop-up", function()
+        reset_stubs(case[2])
+        local mod = load_mod()
+        idle(1)
+        eq("no think error with no conversation", printed_count("conversation check error"), 0)
+        talk({ options = options(2), })
+        tick()
+        idle(mod.REPLY_DELAY + 0.1)
+        check("not armed after 0.6 s", mod.armed == false)
+        idle(mod.POPUP_DELAY)
+        check("armed after the pop-up wait", mod.armed == true)
+        eq("logged once", printed_count("could not read the interact key"), 1)
+        check("still on", mod.enabled == true)
+    end)
+end
+
+real_print(string.format("Number Key Replies tests: %d passed, %d failed", passed, failed))
+os.exit(failed == 0 and 0 or 1)
