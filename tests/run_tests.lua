@@ -83,10 +83,22 @@ local function method(obj, fn)
     end
 end
 
--- A C# List as Lua reads it: a fresh table copy.
+-- A C# List as Lua reads it: a fresh table copy; or, with the userdata_lists option, a registered list: userdata
+-- with Count and 0-based indexes.
 local function clr_list(values)
     local copy = {}
     for i, value in ipairs(values) do copy[i] = value end
+    if world.opts.userdata_lists then
+        return setmetatable({}, {
+            __index = function(_, key)
+                if key == "Count" then return #copy end
+                if type(key) ~= "number" or key < 0 or key >= #copy then
+                    error("index out of range: " .. tostring(key))
+                end
+                return copy[key + 1]
+            end,
+        })
+    end
     return copy
 end
 
@@ -211,6 +223,7 @@ new_component = function(type_name, parent, extra, getters, private)
     values.GetChildByUserData = method(comp, function(data) return find_child(comp, data, false) end)
     values.GetAllChildren = method(comp, function()
         world.scans = world.scans + 1
+        if world.opts.userdata_lists then return clr_list(all_children(comp, {})) end
         return clr_enumerable(all_children(comp, {}))
     end)
     if parent ~= nil then add_child(parent, comp) end
@@ -373,7 +386,8 @@ local function reset_stubs(opts)
         clicked = {}, relays = {}, sounds = 0, scans = 0, hotbar_runs = 0, hotbar_uses = 0, labels_made = 0,
         loose = {}, paints = 0,
         settings = { Keys = opts.keys_mode or "Numbers", ShowNumbers = opts.show_numbers ~= false, },
-        dialog_error = false, opts = opts,
+        dialog_error = false, opts = opts, engine_calls = 0, click_runs = 0, click_error = false,
+        blocking_menu = false, blocking_error = false, focused = nil, setting_error = {},
     }
     -- Takes a rect off its parent: a component-less rect leaves its owner's loose list, a component its parent's kids.
     world.detach = function(rect)
@@ -405,11 +419,15 @@ local function reset_stubs(opts)
             world.patches[id] = { class = class, method = method_name, fn = fn, kind = kind, }
         end,
     }
-    Timer = { GetTime = function() return world.clock end, }
+    Timer = { GetTime = function()
+        world.engine_calls = world.engine_calls + 1
+        return world.clock
+    end, }
 
     local statics = {
         ["Barotrauma.ConversationAction"] = object("Barotrauma.ConversationAction", {}, {
             IsDialogOpen = function()
+                world.engine_calls = world.engine_calls + 1
                 if world.dialog_error then error("IsDialogOpen failed") end
                 for _, box in ipairs(world.boxes) do
                     local data = box.UserData
@@ -419,10 +437,12 @@ local function reset_stubs(opts)
                 return false
             end,
         }),
-        ["Barotrauma.CrewManager"] = object("Barotrauma.CrewManager", {}, {
-            IsCommandInterfaceOpen = function() return world.command end,
-        }),
     }
+    if not opts.no_crew then
+        statics["Barotrauma.CrewManager"] = object("Barotrauma.CrewManager", {}, {
+            IsCommandInterfaceOpen = function() return world.command end,
+        })
+    end
     LuaUserData = {
         CreateStatic = function(name)
             local static = statics[name]
@@ -466,6 +486,12 @@ local function reset_stubs(opts)
             world.sounds = world.sounds + 1
         end,
     })
+    -- Character.Controlled and its FocusedCharacter (the character under the cursor that E would talk to).
+    Character = not opts.no_character and object("Barotrauma.Character", {}, {
+        Controlled = function()
+            return object("Barotrauma.Character", {}, { FocusedCharacter = function() return world.focused end, })
+        end,
+    }) or nil
     Vector2 = function(x, y) return object("Microsoft.Xna.Framework.Vector2", { X = x, Y = y, }) end
     -- Color(r, g, b, a): whole numbers pick the int overload; a fraction would be truncated (probed on MoonSharp).
     Color = function(r, g, b, a)
@@ -475,6 +501,7 @@ local function reset_stubs(opts)
         return object("Microsoft.Xna.Framework.Color", { R = r, G = g, B = b, A = a, })
     end
     world.normal_color = Color(228, 217, 167, 255)
+    if opts.no_color then Color = nil end
 
     local message_box = {}
     setmetatable(message_box, {
@@ -496,6 +523,8 @@ local function reset_stubs(opts)
                 local current = values.Buttons
                 local first = current[1]
                 if first == nil then error("ArgumentOutOfRangeException: Buttons[0]") end
+                world.click_runs = world.click_runs + 1
+                if world.click_error then error("NullReferenceException in the click handler") end
                 return world.handlers[first](first, first.UserData, true)
             end
             if opts.no_enter then
@@ -510,7 +539,11 @@ local function reset_stubs(opts)
             local old_newindex = mt.__newindex
             mt.__newindex = function(t, key, value)
                 old_newindex(t, key, value)
-                if key == "Buttons" then values.Buttons = clr_list(value) end
+                if key == "Buttons" then
+                    local copy = {}
+                    for i, button in ipairs(value) do copy[i] = button end
+                    values.Buttons = copy
+                end
             end
             local old_index = mt.__index
             mt.__index = function(t, key)
@@ -549,7 +582,9 @@ local function reset_stubs(opts)
     local text_static = {}
     setmetatable(text_static, {
         __call = function(_, rect, text, _, _, alignment)
-            if opts.label_fails then error("cannot make a text block") end
+            if opts.label_fails or (opts.label_fails_after and world.labels_made >= opts.label_fails_after) then
+                error("cannot make a text block")
+            end
             local parent = rect.Parent
             local owner
             for comp in pairs(world.kids) do
@@ -559,11 +594,15 @@ local function reset_stubs(opts)
             for i, r in ipairs(world.loose[owner] or {}) do
                 if r == rect then table.remove(world.loose[owner], i) end
             end
+            local normal = world.normal_color
             local block, values = new_component("Barotrauma.GUITextBlock", owner,
-                { Text = text, TextColor = world.normal_color, })
+                { Text = text, TextColor = normal, HoverTextColor = normal, PressedTextColor = normal,
+                    HoverSelectedTextColor = normal, })
             values.RectTransform = rect
+            -- GUITextBlock.OverrideTextColor: idle, hover, selected and disabled; not pressed or hover-selected.
             values.OverrideTextColor = method(block, function(color)
                 values.TextColor = color
+                values.HoverTextColor = color
                 world.paints = world.paints + 1
             end)
             rawset(block, "_rect", rect)
@@ -577,8 +616,12 @@ local function reset_stubs(opts)
             Subscriber = function() return world.subscriber end,
         }),
     }, {
-        PauseMenuOpen = function() return world.pause end,
-        SettingsMenuOpen = function() return world.settings_menu end,
+        -- GUI.InputBlockingMenuOpen: pause, settings, social overlay, console, tab menu, paused mode, campaign
+        -- interface, slideshow.
+        InputBlockingMenuOpen = function()
+            if world.blocking_error then error("cannot read InputBlockingMenuOpen") end
+            return world.pause or world.settings_menu or world.blocking_menu
+        end,
     })
     GUI = {
         GUI = gui_static,
@@ -593,13 +636,16 @@ local function reset_stubs(opts)
     SettingBase = { Boolean = "bool", String = "string", }
     SettingList = { String = "liststring", }
     local wanted_kind = { Keys = "liststring", ShowNumbers = "bool", }
-    ConfigService = {
+    ConfigService = not opts.no_config and {
         TryGetConfig = function(kind, package, name)
             if package ~= PACKAGE then return false, nil end
             if opts.no_settings or wanted_kind[name] ~= kind then return false, nil end
-            return true, object("SettingEntry", {}, { Value = function() return world.settings[name] end, })
+            return true, object("SettingEntry", {}, { Value = function()
+                if world.setting_error[name] then error("cannot read " .. name) end
+                return world.settings[name]
+            end, })
         end,
-    }
+    } or nil
 end
 
 -- Test helpers -----------------------------------------------------------------------------------------------------
@@ -675,9 +721,12 @@ local function idle(seconds)
     for _ = 1, math.floor(seconds * 60 + 0.5) do tick() end
 end
 
--- The player talks to someone: the interact key, then the conversation opens (a talk the player asked for).
+-- The player talks to someone: the interact key on a focused character, then the conversation opens (a talk the
+-- player asked for).
 local function talk(opts)
+    world.focused = {}
     tick({ "Use", })
+    world.focused = nil
     return create_dialog(opts)
 end
 
@@ -721,7 +770,7 @@ test("a client load adds the think and round end hooks and the hotbar patch", fu
     eq("patched class", patch and patch.class, "Barotrauma.CharacterInventory")
     eq("patched method", patch and patch.method, "UpdateSlotInput")
     eq("patch runs before", patch and patch.kind, Hook.HookMethodType.Before)
-    eq("loaded line", printed_count("[Number Key Replies] loaded (v0.1.0)."), 1)
+    eq("loaded line", printed_count("[Number Key Replies] loaded (v" .. mod.VERSION .. ")."), 1)
     check("on", mod.enabled == true)
     check("Buttons made settable", world.accessible["Barotrauma.GUIMessageBox.Buttons"] == true)
     eq("no relay before a conversation", #world.relays, 0)
@@ -1020,6 +1069,7 @@ local BLOCKERS = {
     { "the command menu", function() world.command = true end, },
     { "the pause menu", function() world.pause = true end, },
     { "the settings menu", function() world.settings_menu = true end, },
+    { "the console, the tab menu or another input-blocking menu", function() world.blocking_menu = true end, },
     { "a message box over the conversation", function() new_message_box(MESSAGE_BOX_TYPE.Default, nil) end, },
     { "a message box opened before the conversation", function()
         local box = new_message_box(MESSAGE_BOX_TYPE.Warning, nil)
@@ -1312,14 +1362,9 @@ test("nothing happens with no conversation open", function()
     eq("no scans", world.scans, 0)
 end)
 
-test("message box types and keys are typed values, never numbers, and the conversation is still found", function()
+test("with typed message box types, a conversation under a vote is found", function()
     reset_stubs()
     local mod = load_mod()
-    for number, name in ipairs({ "Default", "InGame", "Vote", "Hint", "Tutorial", "Warning", }) do
-        check(name .. " is not its number", GUI.MessageBox.Type[name] ~= number - 1)
-    end
-    check("Keys.D1 is not a number", type(Keys.D1) ~= "number" and Keys.D1 ~= 1)
-    check("KeyHit refuses a number", not pcall(PlayerInput.KeyHit, 1))
     talk({ options = options(2), })
     new_message_box(MESSAGE_BOX_TYPE.Vote, nil)
     tick()
@@ -1359,7 +1404,6 @@ end)
 test("a pop-up: plain 1 at 1 s, 5 s and 60 s uses the hotbar and picks nothing; its numbers are dimmed", function()
     reset_stubs()
     local mod = load_mod()
-    check("no pop-up wait any more", mod.POPUP_DELAY == nil)
     local _, buttons = create_dialog({ options = options(3), })
     tick()
     idle(mod.REPLY_DELAY + 0.1)
@@ -1489,7 +1533,9 @@ end)
 test("interact, then a box 1.5 s later: asked for (plain numbers after 0.5 s, not restarted)", function()
     reset_stubs()
     local mod = load_mod()
+    world.focused = {}
     tick({ "Use", })
+    world.focused = nil
     idle(1.5)
     create_dialog({ options = options(2), })
     tick()
@@ -1504,7 +1550,9 @@ end)
 test("interact 2.5 s before the box: a pop-up", function()
     reset_stubs()
     local mod = load_mod()
+    world.focused = {}
     tick({ "Use", })
+    world.focused = nil
     idle(2.5)
     create_dialog({ options = options(2), })
     tick()
@@ -1678,6 +1726,7 @@ end)
 local INTERACT_FAILURES = {
     { "the interact key cannot be read", { interact_fails = true, }, },
     { "InputType.Use is missing", { no_input_type = true, }, },
+    { "Character is missing", { no_character = true, }, },
 }
 
 for _, case in ipairs(INTERACT_FAILURES) do
@@ -1697,6 +1746,343 @@ for _, case in ipairs(INTERACT_FAILURES) do
         check("still on", mod.enabled == true)
     end)
 end
+
+-- Panel fixes ------------------------------------------------------------------------------------------------------
+
+-- Arms a pop-up (no talk) with `n` replies; returns its buttons.
+local function armed_popup(mod, n)
+    local _, buttons = create_dialog({ options = options(n or 2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    return buttons
+end
+
+-- Arms a talk with `n` replies; returns its box and buttons.
+local function armed_talk(mod, n, opts)
+    opts = opts or {}
+    opts.options = options(n or 2)
+    local box, buttons = talk(opts)
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    return box, buttons
+end
+
+local NO_TALKS = {
+    { "E on a door or a cabinet (no focused character)", function() end, },
+    { "E typed in the chat", function()
+        world.focused = {}
+        world.subscriber = {}
+    end, },
+    { "E with the console open", function()
+        world.focused = {}
+        world.blocking_menu = true
+    end, },
+}
+
+for _, case in ipairs(NO_TALKS) do
+    test(case[1] .. " is no talk: the conversation 1 s later is a pop-up", function()
+        reset_stubs()
+        local mod = load_mod()
+        case[2]()
+        tick({ "Use", })
+        world.focused, world.subscriber, world.blocking_menu = nil, nil, false
+        idle(1)
+        armed_popup(mod)
+        check("armed", mod.armed == true)
+        check("the number row does not pick", mod.row_keys == false)
+        eq("plain 1: hotbar used", tick({ "D1", }), true)
+        eq("no pick", #world.selected, 0)
+    end)
+end
+
+test("E on a focused character is a talk", function()
+    reset_stubs()
+    local mod = load_mod()
+    world.focused = {}
+    tick({ "Use", })
+    world.focused = nil
+    idle(1)
+    armed_popup(mod)
+    check("the number row picks", mod.row_keys == true)
+end)
+
+test("an input-blocking menu (console, tab menu, store) stops the keys and dims the numbers; normal after", function()
+    reset_stubs()
+    local mod = load_mod()
+    local _, buttons = armed_talk(mod)
+    check("normal before", not is_dim(buttons[1]))
+    world.blocking_menu = true
+    tick()
+    check("not armed", mod.armed == false)
+    check("dimmed while blocked", is_dim(buttons[1]) and is_dim(buttons[2]))
+    check("still shown", label_of(buttons[1]).Visible == true)
+    eq("hotbar used", tick({ "D1", }), true)
+    eq("no pick", #world.selected, 0)
+    world.blocking_menu = false
+    tick()
+    check("normal again", not is_dim(buttons[1]))
+end)
+
+test("another box over the conversation dims the numbers; normal after it closes", function()
+    reset_stubs()
+    local mod = load_mod()
+    local _, buttons = armed_talk(mod)
+    local cover = new_message_box(MESSAGE_BOX_TYPE.Default, nil)
+    tick()
+    check("dimmed while covered", is_dim(buttons[1]))
+    cover.Close()
+    tick()
+    check("normal again", not is_dim(buttons[1]))
+end)
+
+test("InputBlockingMenuOpen unreadable: input counts as blocked, said once", function()
+    reset_stubs()
+    local mod = load_mod()
+    world.blocking_error = true
+    talk({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    check("not armed", mod.armed == false)
+    eq("hotbar used", tick({ "D1", }), true)
+    tick({ "NumPad1", })
+    eq("no pick", #world.selected, 0)
+    eq("said once", printed_count("could not read InputBlockingMenuOpen"), 1)
+    check("still on", mod.enabled == true)
+end)
+
+test("an answered box whose replies were dead for 30 s judges its next set afresh", function()
+    reset_stubs()
+    local mod = load_mod()
+    local box = armed_talk(mod)
+    tick({ "D1", })
+    eq("answered", world.selected[1], 0)
+    idle(29)
+    local box2 = create_dialog({ options = options(2), })
+    eq("same box", box2, box)
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    check("within 30 s: still asked for", mod.row_keys == true)
+    tick({ "D1", })
+    eq("answered again", world.selected[2], 0)
+    idle(31)
+    create_dialog({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    check("after 30 s dead: a pop-up", mod.row_keys == false)
+    eq("plain 1: hotbar used", tick({ "D1", }), true)
+    eq("no third pick", #world.selected, 2)
+end)
+
+test("a page read for over 30 s before its Continue arrow is pressed stays part of the talk", function()
+    reset_stubs()
+    local mod = load_mod()
+    local box = talk({ options = {}, })
+    tick()
+    idle(45)
+    eq("same box", create_dialog({ options = options(2), }), box)
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    check("still asked for", mod.row_keys == true)
+    tick({ "D2", })
+    eq("plain 2 picks", world.selected[1], 1)
+end)
+
+test("a pop-up: Alt let go in the same tick as the digit gives the hotbar the key and picks nothing", function()
+    reset_stubs()
+    local mod = load_mod()
+    armed_popup(mod)
+    world.alt = true
+    tick()
+    check("the number row picks with Alt", mod.row_keys == true)
+    world.alt = false
+    eq("hotbar used", tick({ "D1", }), true)
+    eq("no pick", #world.selected, 0)
+end)
+
+test("a click that fails turns the mod off once: the hotbar is free, the numbers gone, no second click", function()
+    reset_stubs()
+    local mod = load_mod()
+    local _, buttons = armed_talk(mod)
+    world.click_error = true
+    tick({ "D1", })
+    eq("one click run", world.click_runs, 1)
+    check("off", mod.enabled == false)
+    eq("one line", printed_count("a reply's click failed"), 1)
+    eq("said off once", printed_count("is off until the next load"), 1)
+    check("numbers gone", label_of(buttons[1]).Visible == false and label_of(buttons[2]).Visible == false)
+    eq("hotbar used", tick({ "D1", }), true)
+    tick({ "NumPad1", })
+    eq("still one click run", world.click_runs, 1)
+end)
+
+test("one think error releases the keys, hides the numbers and forgets the conversation; then it goes on", function()
+    reset_stubs()
+    local mod = load_mod()
+    local _, buttons = armed_talk(mod)
+    world.dialog_error = true
+    tick()
+    check("keys released", mod.armed == false)
+    check("numbers hidden", label_of(buttons[1]).Visible == false)
+    world.dialog_error = false
+    tick()
+    check("still on", mod.enabled == true)
+    idle(mod.REPLY_DELAY + 0.1)
+    check("armed again after a new wait", mod.armed == true)
+    tick({ "NumPad2", })
+    eq("picks", world.selected[1], 1)
+    eq("logged once", printed_count("conversation check error"), 1)
+end)
+
+test("think errors: 9 in a row and a pass do not turn it off; 10 in a row do, and no engine call follows", function()
+    reset_stubs()
+    local mod = load_mod()
+    eq("ten in a row", mod.MAX_THINK_ERRORS, 10)
+    armed_talk(mod)
+    world.dialog_error = true
+    idle(9 / 60)
+    world.dialog_error = false
+    tick()
+    world.dialog_error = true
+    idle(9 / 60)
+    check("still on after 9, a pass, 9", mod.enabled == true)
+    tick()
+    check("off after 10 in a row", mod.enabled == false)
+    eq("one line", printed_count("failed 10 ticks in a row"), 1)
+    local calls = world.engine_calls
+    idle(1)
+    eq("hotbar used", tick({ "D1", }), true)
+    eq("no engine call after", world.engine_calls, calls)
+end)
+
+test("a dimmed number stays dimmed while the mouse is held on its reply (pressed and hover-selected)", function()
+    reset_stubs()
+    local mod = load_mod()
+    local buttons = armed_popup(mod)
+    local label = label_of(buttons[1])
+    eq("pressed dimmed", label.PressedTextColor.A, 153)
+    eq("hover-selected dimmed", label.HoverSelectedTextColor.A, 153)
+    world.alt = true
+    tick()
+    eq("pressed normal with Alt", label.PressedTextColor, world.normal_color)
+end)
+
+test("Color missing: said once; no number where it would be dimmed, plain numbers still shown", function()
+    reset_stubs({ no_color = true, })
+    local mod = load_mod()
+    eq("said once", printed_count("Color is not readable"), 1)
+    local buttons = armed_popup(mod)
+    check("no number on a pop-up", label_of(buttons[1]) == nil or label_of(buttons[1]).Visible == false)
+    world.alt = true
+    tick()
+    check("shown with Alt", label_of(buttons[1]) ~= nil and label_of(buttons[1]).Visible == true)
+    world.alt = false
+    tick()
+    check("gone again without Alt", label_of(buttons[1]).Visible == false)
+    tick({ "NumPad1", })
+    eq("the numpad still picks", world.selected[1], 0)
+end)
+
+test("a label shown again gets its text set", function()
+    reset_stubs()
+    local mod = load_mod()
+    local _, buttons = armed_talk(mod)
+    label_of(buttons[1]).Text = "x"
+    world.settings.ShowNumbers = false
+    tick()
+    world.settings.ShowNumbers = true
+    tick()
+    eq("text set again", label_of(buttons[1]).Text, "1")
+end)
+
+test("after a label failure, the labels made before it are still hidden", function()
+    reset_stubs({ label_fails_after = 1, })
+    local mod = load_mod()
+    local _, buttons = armed_talk(mod)
+    check("the first label made", label_of(buttons[1]) ~= nil and label_of(buttons[1]).Visible == true)
+    eq("failure logged", printed_count("could not show the number keys"), 1)
+    tick({ "D2", })
+    eq("picked", world.selected[1], 1)
+    check("the first label hidden after the pick", label_of(buttons[1]).Visible == false)
+end)
+
+test("a setting whose Value raises keeps its last good value, said once", function()
+    reset_stubs({ keys_mode = "Numpad", show_numbers = false, })
+    local mod = load_mod()
+    local _, buttons = armed_talk(mod)
+    world.setting_error.Keys = true
+    world.setting_error.ShowNumbers = true
+    idle(0.5)
+    eq("Keys kept: plain 1 uses the hotbar", tick({ "D1", }), true)
+    check("ShowNumbers kept: no numbers", label_of(buttons[1]) == nil)
+    eq("Keys said once", printed_count("could not read the setting Keys"), 1)
+    eq("ShowNumbers said once", printed_count("could not read the setting ShowNumbers"), 1)
+end)
+
+test("a setting whose Value raises from the start uses its default", function()
+    reset_stubs({ keys_mode = "Numpad", })
+    world.setting_error.Keys = true
+    local mod = load_mod()
+    armed_talk(mod)
+    eq("Numbers: plain 1 picks", tick({ "D1", }), false)
+    eq("picked", world.selected[1], 0)
+end)
+
+test("userdata lists (Count, 0-based) for MessageBoxes and the children", function()
+    reset_stubs({ userdata_lists = true, })
+    local mod = load_mod()
+    check("MessageBoxes is userdata-like", type(GUI.MessageBox.MessageBoxes) == "table"
+        and GUI.MessageBox.MessageBoxes.Count == 0)
+    armed_talk(mod, 3)
+    tick({ "D2", })
+    eq("second reply", world.selected[1], 1)
+    local _, more = create_dialog({ options = options(2), })
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    tick({ "D2", })
+    eq("second reply of the continuation", world.clicked[2], more[2])
+end)
+
+test("CrewManager missing: said once, the keys work", function()
+    reset_stubs({ no_crew = true, })
+    local mod = load_mod()
+    eq("said once", printed_count("CrewManager is not readable"), 1)
+    armed_talk(mod)
+    tick({ "D1", })
+    eq("picked", world.selected[1], 0)
+end)
+
+test("ConfigService missing: Numbers and numbers shown, no 'not found' line", function()
+    reset_stubs({ no_config = true, })
+    local mod = load_mod()
+    local _, buttons = armed_talk(mod)
+    check("numbers shown", label_of(buttons[1]) ~= nil and label_of(buttons[1]).Visible == true)
+    tick({ "D1", })
+    eq("picked", world.selected[1], 0)
+    eq("no line", printed_count("not found"), 0)
+end)
+
+test("a set with only a Continue button is not read again every tick", function()
+    reset_stubs()
+    local mod = load_mod()
+    talk({ options = {}, })
+    tick()
+    local scans = world.scans
+    idle(mod.REPLY_DELAY + 1)
+    eq("no scans while nothing changes", world.scans, scans)
+end)
+
+test("a live change of Keys repaints the shown numbers", function()
+    reset_stubs()
+    local mod = load_mod()
+    local _, buttons = armed_talk(mod)
+    check("normal in Numbers", not is_dim(buttons[1]))
+    world.settings.Keys = "Numpad"
+    tick()
+    check("dimmed in Numpad", is_dim(buttons[1]) and is_dim(buttons[2]))
+    world.settings.Keys = "Numbers"
+    tick()
+    check("normal again", not is_dim(buttons[1]))
+end)
 
 real_print(string.format("Number Key Replies tests: %d passed, %d failed", passed, failed))
 os.exit(failed == 0 and 0 or 1)

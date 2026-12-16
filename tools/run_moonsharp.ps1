@@ -50,7 +50,10 @@ $osTable.Set("exit", [MoonSharp.Interpreter.DynValue]::NewCallback(
     [Func[MoonSharp.Interpreter.ScriptExecutionContext, MoonSharp.Interpreter.CallbackArguments, MoonSharp.Interpreter.DynValue]] {
         param($context, $arguments)
         $value = $arguments.RawGet(0, $true)
-        $script:exitCode = if ($null -ne $value -and $value.Type -eq [MoonSharp.Interpreter.DataType]::Number) { [int]$value.Number } else { 0 }
+        # os.exit(n) exits n, os.exit() and os.exit(nil) exit 0, and any other argument exits 1.
+        $script:exitCode = if ($null -eq $value -or $value.IsNil()) { 0 }
+            elseif ($value.Type -eq [MoonSharp.Interpreter.DataType]::Number) { [int]$value.Number }
+            else { 1 }
         throw [System.OperationCanceledException]::new("os.exit")
     }))
 

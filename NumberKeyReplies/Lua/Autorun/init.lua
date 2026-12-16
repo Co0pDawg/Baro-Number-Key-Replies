@@ -8,15 +8,20 @@
 -- Order inside one game tick (GameMain.Update): PlayerInput.Update reads the keys, Screen.Selected.Update runs the
 -- hotbar (CharacterInventory.UpdateSlotInput), then CoroutineManager.Update fires LuaCs's think. So the hotbar patch
 -- acts on what think published the tick before, and think picks only when that published state already allowed it,
--- so one press never both picks a reply and uses a hotbar item. A pick also blocks the hotbar for the rest of its own
--- tick, in case UpdateSlotInput runs after think.
+-- so one number-row press never both picks a reply and uses a hotbar item. Where the number row needs Alt, the patch
+-- also checks that Alt is down at that moment, so a press in the tick Alt is let go goes to the hotbar. A pick also
+-- blocks the hotbar for the rest of its own tick, in case UpdateSlotInput runs after think. The exception is the
+-- numpad: the mod leaves the game's own use of it alone, so a numpad key the game binds to something else (voice chat,
+-- for example) does both.
 --
 -- The wait and the pop-up rule (S3): every set of replies waits REPLY_DELAY, never restarted; the hotbar works as usual
--- meanwhile. A conversation the player asked for (the interact key, InputType.Use, or an answer, hit within
--- INTERACT_WINDOW seconds before its box was first shown, or one the player already answered in in the same box) takes
--- the plain number row in Keys = Numbers. Any other conversation is a pop-up: its number row picks only while Alt is
--- held, so a player pressing hotbar keys never answers one by accident; the numpad picks as usual. A number shown
--- dimmed means its plain number-row key does not pick now.
+-- meanwhile. A conversation the player asked for takes the plain number row in Keys = Numbers: a talk (the interact
+-- key, InputType.Use, hit while the controlled character has a focused character and input is not blocked) or an
+-- answer, within INTERACT_WINDOW seconds before its box was first shown; or a set in a box the player already answered
+-- in, until that box has had nothing to answer or continue for STALE_AFTER seconds (the game reuses an open box for
+-- unrelated events). Any other conversation is a pop-up: its number row picks only while Alt is held, so a player
+-- pressing hotbar keys never answers one by accident; the numpad picks as usual. A number shown dimmed means its
+-- plain number-row key does not pick now.
 --
 -- Lua/Autorun (STANDARDS.md): runs only while the mod is enabled. Safe to re-run on cl_reloadlua: the hook and the
 -- patch replace themselves by name, and the first conversation seen takes off the number labels an earlier load left.
@@ -29,8 +34,12 @@ M.Package = type(mod_info) == "table" and mod_info.Package or nil
 M.VERSION = "0.1.0"
 -- Seconds after a set of live replies first appears before the keys pick (S3), for every conversation.
 M.REPLY_DELAY = 0.5
--- Seconds before a box is first shown in which an interact-key hit makes it asked for (covers multiplayer latency).
+-- Seconds before a box is first shown in which a talk or an answer makes it asked for (covers multiplayer latency).
 M.INTERACT_WINDOW = 2
+-- Seconds a box has no live reply and no Continue arrow before its next set is judged afresh.
+M.STALE_AFTER = 30
+-- Failing think ticks in a row that turn the mod off.
+M.MAX_THINK_ERRORS = 10
 -- Replies 1 to 10 have keys (0 is the tenth).
 M.MAX_KEYS = 10
 M.KEYS_SETTING = "Keys"
@@ -40,6 +49,8 @@ M.DEFAULT_MODE = "Numbers"
 -- The conversation window's UserData (ConversationAction.cs), and its reply list's.
 M.CONVERSATION_TAG = "ConversationAction"
 M.LIST_TAG = "conversationlist"
+-- The UserData of the arrow on a page without replies (ConversationAction.cs AssignActionsToButtons).
+M.CONTINUE_TAG = "ContinueButton"
 -- The UserData of the number label added to a reply button.
 M.LABEL_TAG = "NumberKeyReplies.label"
 -- The label's width, relative to the button (the button is 0.9 of the list's width, centered: a 0.05 margin).
@@ -51,10 +62,11 @@ M.LABEL_WIDTH = 0.05
 local box_types = {}
 
 -- Published by think for the hotbar patch, which only reads them: live replies past their delay with nothing
--- blocking the keys (armed), and whether the number row picks replies right now (row_keys: Numbers in a conversation
--- the player asked for, or Alt held in Numbers or AltNumbers).
+-- blocking the keys (armed), whether the number row picks replies right now (row_keys), and whether it needs Alt held
+-- for that (row_alt: AltNumbers, or a pop-up in Numbers).
 M.armed = false
 M.row_keys = false
+M.row_alt = false
 M.enabled = false
 
 function M.log(message)
@@ -77,11 +89,18 @@ end
 -- Setup -------------------------------------------------------------------------------------------------------------
 
 local disabled = false
+-- Hides the shown numbers and forgets the conversation; defined with the conversation state below.
+local release = nil
+
+local function release_keys()
+    M.armed, M.row_keys, M.row_alt = false, false, false
+end
 
 local function turn_off(message)
     disabled = true
     M.enabled = false
-    M.armed, M.row_keys = false, false
+    release_keys()
+    if release ~= nil then pcall(release) end
     log_once("off", message .. " Number Key Replies is off until the next load.")
 end
 
@@ -101,32 +120,53 @@ local keys_setting = find_setting(M.KEYS_SETTING, { SettingList ~= nil and Setti
     SettingBase ~= nil and SettingBase.String or false, })
 local show_setting = find_setting(M.SHOW_SETTING, { SettingBase ~= nil and SettingBase.Boolean or false, })
 
--- Keys, read live: Numbers when missing, unreadable or another value.
-local function keys_mode()
-    if keys_setting == nil then return M.DEFAULT_MODE end
-    local ok, value = pcall(function() return keys_setting.Value end)
-    if ok and M.MODES[value] then return value end
-    return M.DEFAULT_MODE
+-- The last good value of each setting: a setting whose Value raises keeps it (the default if there was none).
+local last_good = {}
+
+-- A setting's value, read live: the default when missing or not valid; the last good value when it raises.
+local function read_setting(setting, name, default, is_valid)
+    if setting == nil then return default end
+    local ok, value = pcall(function() return setting.Value end)
+    if ok then
+        if not is_valid(value) then return default end
+        last_good[name] = value
+        return value
+    end
+    log_once("setting " .. name, "could not read the setting " .. name .. " (" .. tostring(value) .. "); its last "
+        .. "value is kept.")
+    if last_good[name] == nil then return default end
+    return last_good[name]
 end
 
--- ShowNumbers: on when missing or unreadable.
+local function is_mode(value)
+    return M.MODES[value] == true
+end
+
+local function is_boolean(value)
+    return type(value) == "boolean"
+end
+
+-- Keys: Numbers when missing or another value.
+local function keys_mode()
+    return read_setting(keys_setting, M.KEYS_SETTING, M.DEFAULT_MODE, is_mode)
+end
+
+-- ShowNumbers: on when missing.
 local function is_showing_numbers()
-    if show_setting == nil then return true end
-    local ok, value = pcall(function() return show_setting.Value end)
-    return not ok or value ~= false
+    return read_setting(show_setting, M.SHOW_SETTING, true, is_boolean)
 end
 
 local conversation_static, crew_static
 local row_keys, pad_keys = {}, {}
--- InputType.Use: the interact key that starts a talk (Character.cs: onCustomInteract on IsKeyHit(InputType.Use);
--- ConversationAction.cs and CampaignMode.cs show it as the Talk key). Select is the primary mouse button, also Shoot.
+-- InputType.Use: the interact key that starts a talk (Character.cs: onCustomInteract on IsKeyHit(InputType.Use) with a
+-- FocusedCharacter; ConversationAction.cs and CampaignMode.cs show it as the Talk key).
 local use_input = nil
 local interact_readable = true
 
 local function interact_unreadable(err)
     interact_readable = false
-    log_once("interact", "could not read the interact key (" .. tostring(err) .. "); every conversation is a pop-up "
-        .. "(Alt + number, or the numpad).")
+    log_once("interact", "could not read the interact key or its target (" .. tostring(err) .. "); every "
+        .. "conversation is a pop-up (Alt + number, or the numpad).")
 end
 
 do
@@ -171,24 +211,31 @@ local normal_color = nil
 do
     local ok = pcall(function() dim_color = Color(153, 153, 153, 153) end)
     if not ok or dim_color == nil then
-        M.log("Color is not readable, so the numbers are never dimmed.")
+        M.log("Color is not readable, so a number that would be dimmed is not shown.")
         dim_color = nil
     end
 end
 
 -- Collections ---------------------------------------------------------------------------------------------------------
 
--- Calls fn for each element of a C# collection: a List as a table copy (1-based), a registered list as userdata
--- (0-based, with Count), or any other IEnumerable, walked once by a bare for.
+-- A registered list's Count, or nil for a table copy or another collection.
+local function list_count(collection)
+    local ok, count = pcall(function() return collection.Count end)
+    if ok and type(count) == "number" then return count end
+    return nil
+end
+
+-- Calls fn for each element of a C# collection: a registered list as userdata (0-based, with Count), a List as a
+-- table copy (1-based), or any other IEnumerable, walked once by a bare for.
 local function each(collection, fn)
     if collection == nil then return end
-    if type(collection) == "table" then
-        for _, value in ipairs(collection) do fn(value) end
+    local count = list_count(collection)
+    if count ~= nil then
+        for i = 0, count - 1 do fn(collection[i]) end
         return
     end
-    local ok, count = pcall(function() return collection.Count end)
-    if ok and type(count) == "number" then
-        for i = 0, count - 1 do fn(collection[i]) end
+    if type(collection) == "table" then
+        for _, value in ipairs(collection) do fn(value) end
         return
     end
     for value in collection do fn(value) end
@@ -196,7 +243,7 @@ end
 
 -- A C# List as a 1-based array and its length (a null entry leaves a hole in a table copy).
 local function to_array(collection)
-    if type(collection) == "table" then
+    if type(collection) == "table" and list_count(collection) == nil then
         local n = 0
         for key in pairs(collection) do
             if type(key) == "number" and key > n then n = key end
@@ -215,9 +262,9 @@ end
 
 local relay = nil
 
--- Makes the relay box once and closes it in the same frame: it leaves MessageBoxes and the canvas at once
--- (GUIMessageBox.Close, a Default box is not animated). Returns whether it is ready.
-local function make_relay()
+-- Makes the relay box once and closes it in the same frame: a Default box is not animated, so it leaves MessageBoxes
+-- at once (GUIMessageBox.Close). Returns whether it is ready.
+local function has_relay()
     if relay ~= nil then return true end
     local box
     local ok, err = pcall(function()
@@ -229,10 +276,10 @@ local function make_relay()
         turn_off("could not make the reply relay (" .. tostring(err) .. ").")
         return false
     end
-    local has_relay = pcall(function()
+    local has_enter = pcall(function()
         if box.OnEnterPressed == nil then error("no OnEnterPressed") end
     end)
-    if not has_relay then
+    if not has_enter then
         turn_off("could not make the reply relay (it has no OnEnterPressed).")
         return false
     end
@@ -240,8 +287,9 @@ local function make_relay()
     return true
 end
 
--- Clicks the button through the relay: the game runs button.OnClicked(button, button.UserData) itself.
-local function click(button)
+-- Clicks the button through the relay: the game runs button.OnClicked(button, button.UserData) itself. Returns whether
+-- the click ran without error, and the error.
+local function has_clicked(button)
     local ok, err = pcall(function()
         relay.Buttons = { button, }
         local run = relay.OnEnterPressed
@@ -252,12 +300,9 @@ local function click(button)
         end
     end)
     pcall(function() relay.Buttons = {} end)
-    if not ok then
-        log_once("click", "a reply's click failed: " .. tostring(err))
-        return false
-    end
+    if not ok then return false, err end
     pcall(function() SoundPlayer.PlayUISound(button.ClickSound) end)
-    return true
+    return true, nil
 end
 
 -- Labels (S6) --------------------------------------------------------------------------------------------------------
@@ -269,27 +314,44 @@ local function label_failed(err)
     log_once("labels", "could not show the number keys on the replies: " .. tostring(err))
 end
 
--- Draws a label dimmed or in its own color. OverrideTextColor sets every state's color: the button hands its own
--- state (hover, pressed) down to its children (GUIButton.Update), and TextColor alone is only the idle state's.
-local function paint(label, dim)
-    local color = dim and dim_color or normal_color
-    if color ~= nil then label.OverrideTextColor(color) end
+-- Runs fn on the button's number label, if it has one. It runs also after a label failure, so hiding reaches every
+-- label made.
+local function with_label(button, fn)
+    local ok, err = pcall(function()
+        local label = button.GetChildByUserData(M.LABEL_TAG)
+        if label ~= nil then fn(label) end
+    end)
+    if not ok then label_failed(err) end
 end
 
--- Shows the reply's key ("1", ..., "0") to the left of its text, dimmed when `dim`; once per button.
+-- Draws a label dimmed or in its own color. OverrideTextColor sets the idle, hover, selected and disabled colors, not
+-- the pressed and hover-selected ones (GUITextBlock.cs), and the button hands its own state, Pressed too, down to its
+-- children (GUIButton.Update): so those two are set as well.
+local function paint(label, dim)
+    local color = dim and dim_color or normal_color
+    if color == nil then return end
+    label.OverrideTextColor(color)
+    label.PressedTextColor = color
+    label.HoverSelectedTextColor = color
+end
+
+-- Shows the reply's key ("1", ..., "0") to the left of its text, dimmed when `dim`; made once per button.
 local function show_label(button, position, dim)
     if labels_failed then return end
+    local text = tostring(position % 10)
+    local reused = false
+    with_label(button, function(label)
+        reused = true
+        label.Text = text
+        label.Visible = true
+        paint(label, dim)
+    end)
+    if reused or labels_failed then return end
     local rect = nil
     local ok, err = pcall(function()
-        local existing = button.GetChildByUserData(M.LABEL_TAG)
-        if existing ~= nil then
-            existing.Visible = true
-            paint(existing, dim)
-            return
-        end
         rect = GUI.RectTransform(Vector2(M.LABEL_WIDTH, 1), button.RectTransform, GUI.Anchor.CenterLeft,
             GUI.Pivot.CenterRight)
-        local label = GUI.TextBlock(rect, tostring(position % 10), nil, nil, GUI.Alignment.Center)
+        local label = GUI.TextBlock(rect, text, nil, nil, GUI.Alignment.Center)
         rect = nil
         label.UserData = M.LABEL_TAG
         label.CanBeFocused = false
@@ -305,13 +367,8 @@ local function show_label(button, position, dim)
     end
 end
 
-local function dim_label(button, dim)
-    if labels_failed then return end
-    local ok, err = pcall(function()
-        local existing = button.GetChildByUserData(M.LABEL_TAG)
-        if existing ~= nil then paint(existing, dim) end
-    end)
-    if not ok then label_failed(err) end
+local function hide_label(button)
+    with_label(button, function(label) label.Visible = false end)
 end
 
 local cleared = false
@@ -328,15 +385,6 @@ local function clear_old_labels(content)
             if child ~= nil and child.UserData == M.LABEL_TAG then old[#old + 1] = child end
         end)
         for _, label in ipairs(old) do label.RectTransform.Parent = nil end
-    end)
-    if not ok then label_failed(err) end
-end
-
-local function hide_label(button)
-    if labels_failed then return end
-    local ok, err = pcall(function()
-        local existing = button.GetChildByUserData(M.LABEL_TAG)
-        if existing ~= nil then existing.Visible = false end
     end)
     if not ok then label_failed(err) end
 end
@@ -397,13 +445,13 @@ end
 local function scan(content)
     local live = {}
     each(content.GetAllChildren(), function(child)
-        if type(child.UserData) == "number" and is_live(child) then live[#live + 1] = child end
+        if child ~= nil and type(child.UserData) == "number" and is_live(child) then live[#live + 1] = child end
     end)
     table.sort(live, function(a, b) return a.UserData < b.UserData end)
     return live
 end
 
-local function same_buttons(a, b)
+local function is_same_set(a, b)
     if #a ~= #b then return false end
     for i = 1, #a do
         if a[i] ~= b[i] then return false end
@@ -411,7 +459,7 @@ local function same_buttons(a, b)
     return true
 end
 
-local function still_live(live)
+local function is_still_live(live)
     for _, button in ipairs(live) do
         if not is_live(button) then return false end
     end
@@ -427,32 +475,24 @@ local function is_answered(live)
     return false
 end
 
--- Shows or hides the number labels of replies 1 to MAX_KEYS.
-local function set_labels(found, show)
-    for position, button in ipairs(found.live) do
-        if position > M.MAX_KEYS then break end
-        if show then show_label(button, position, found.dim) else hide_label(button) end
-    end
-    found.labels_on = show
+-- Calls fn(button, position) for replies 1 to MAX_KEYS of a set.
+local function for_keyed(found, fn)
+    for position = 1, math.min(#found.live, M.MAX_KEYS) do fn(found.live[position], position) end
 end
 
--- Dims or restores the numbers of a set; only when that changes.
-local function dim_labels(found, dim)
-    found.dim = dim
-    for position, button in ipairs(found.live) do
-        if position > M.MAX_KEYS then break end
-        dim_label(button, dim)
-    end
+-- Shows, dims or hides the numbers of a set, only when that changes. Where the dim color is unreadable, a number that
+-- would be dimmed is not shown.
+local function set_labels(found, show, dim)
+    if show == found.show and dim == found.dim then return end
+    found.show, found.dim = show, dim
+    local visible = show and (not dim or dim_color ~= nil)
+    for_keyed(found, function(button, position)
+        if visible then show_label(button, position, dim) else hide_label(button) end
+    end)
 end
 
 local function hide_labels(found)
-    if found ~= nil and found.labels_on then set_labels(found, false) end
-end
-
--- Keeps the labels of an armed set in step with ShowNumbers, read live.
-local function sync_labels(found)
-    local show = is_showing_numbers()
-    if show ~= found.labels_on then set_labels(found, show) end
+    if found ~= nil then set_labels(found, false, found.dim) end
 end
 
 local last_interact = nil
@@ -464,29 +504,35 @@ local function is_recent(at, now)
 end
 
 -- The live replies of `box`, read again only when the box, its list's child count or a cached reply's state changed.
--- A new set of replies starts its wait; it is asked for when the box was asked for (the interact key hit, or a reply
--- answered, within INTERACT_WINDOW before the box was first shown: a talk, or the same conversation going on in a new
--- box) or the player answered an earlier set in it.
+-- A new set of replies starts its wait; it is asked for when the box was asked for (a talk, or a reply answered,
+-- within INTERACT_WINDOW before the box was first shown: the same conversation going on in a new box) or the player
+-- answered an earlier set in it. A box with nothing to answer or continue for STALE_AFTER seconds is judged afresh; a
+-- page still waiting on its Continue arrow is being read, so its clock does not run.
 local function live_replies(box, now)
     local content, count
     local old = seen
-    if old ~= nil and old.box == box then
+    local same_box = old ~= nil and old.box == box
+    if same_box then
         content = old.content
         count = content.CountChildren
-        if count == old.count and still_live(old.live) then return old end
+        if #old.live == 0 and box.FindChild(M.CONTINUE_TAG, true) ~= nil then old.dead_since = now end
+        if count == old.count and is_still_live(old.live) then return old end
     else
         content = box.FindChild(M.LIST_TAG, true).Content
         if not cleared then clear_old_labels(content) end
         count = content.CountChildren
     end
     local live = scan(content)
-    local box_asked, box_answered
-    if old ~= nil and old.box == box and same_buttons(old.live, live) then
+    if same_box and is_same_set(old.live, live) then
         old.count = count
         return old
     end
     if old ~= nil and is_answered(old.live) then last_answer = now end
-    if old ~= nil and old.box == box then
+    local dead_since = nil
+    if #live == 0 then dead_since = same_box and old.dead_since or now end
+    local is_stale = same_box and old.dead_since ~= nil and now - old.dead_since >= M.STALE_AFTER
+    local box_asked, box_answered
+    if same_box and not is_stale then
         box_asked = old.box_asked
         box_answered = old.box_answered or is_answered(old.live)
     else
@@ -495,9 +541,9 @@ local function live_replies(box, now)
     end
     hide_labels(old)
     seen = {
-        box = box, content = content, count = count, live = live, wait_from = now, waited = false,
+        box = box, content = content, count = count, live = live, wait_from = now, dead_since = dead_since,
         asked = box_asked or box_answered, box_asked = box_asked, box_answered = box_answered,
-        labels_armed = false, labels_on = false, dim = false,
+        labels_armed = false, show = false, dim = false,
     }
     return seen
 end
@@ -506,17 +552,41 @@ end
 -- last tick.
 local function forget(now)
     if seen == nil then return end
-    if not still_live(seen.live) and is_answered(seen.live) then last_answer = now end
+    if not is_still_live(seen.live) and is_answered(seen.live) then last_answer = now end
     hide_labels(seen)
     seen = nil
 end
 
+release = function()
+    local found = seen
+    seen = nil
+    hide_labels(found)
+end
+
 -- Keys (S2) ----------------------------------------------------------------------------------------------------------
 
+-- The pause, settings, social, console, tab and campaign menus, paused mode and a slideshow
+-- (GUI.InputBlockingMenuOpen), typing (the keyboard subscriber) and the command menu. Unreadable: blocked, said once.
 local function is_input_blocked()
     if GUI.GUI.KeyboardDispatcher.Subscriber ~= nil then return true end
-    if GUI.GUI.PauseMenuOpen == true or GUI.GUI.SettingsMenuOpen == true then return true end
+    local ok, open = pcall(function() return GUI.GUI.InputBlockingMenuOpen end)
+    if not ok then
+        log_once("blocking", "could not read InputBlockingMenuOpen (" .. tostring(open) .. "); the keys stay off.")
+        return true
+    end
+    if open == true then return true end
     return crew_static ~= nil and crew_static.IsCommandInterfaceOpen == true
+end
+
+-- Whether the number row needs Alt held to pick (S3): in AltNumbers, and in Numbers for a pop-up.
+local function is_alt_needed(mode, asked)
+    return mode == "AltNumbers" or (mode == "Numbers" and not asked)
+end
+
+-- Whether the plain number row picks replies now: never in Numpad; with Alt held where Alt is needed.
+local function is_row_picking(mode, alt_needed)
+    if mode == "Numpad" then return false end
+    return not alt_needed or PlayerInput.IsAltDown() == true
 end
 
 -- The reply (1-based) whose key was hit this tick, or nil. The number row counts only when it also picked replies on
@@ -529,25 +599,22 @@ local function pressed_reply(count, row_now, was_row, was_armed)
     return nil
 end
 
--- Whether the plain number row picks replies now (S3): in Numbers, for a conversation the player asked for; while Alt
--- is held, in Numbers (a pop-up) and AltNumbers; never in Numpad.
-local function row_picks(mode, asked)
-    if mode == "Numpad" then return false end
-    if mode == "Numbers" and asked then return true end
-    return PlayerInput.IsAltDown() == true
+-- A talk: the interact key hit while the controlled character has a focused character (Character.cs: the Use on a
+-- focused character runs its onCustomInteract). E on a door or a cabinet has no focused character.
+local function is_talk_hit()
+    if not PlayerInput.KeyHit(use_input) then return false end
+    local controlled = Character.Controlled
+    return controlled ~= nil and controlled.FocusedCharacter ~= nil
 end
 
-local function interact_hit()
-    return PlayerInput.KeyHit(use_input)
-end
-
--- Notes the tick of an interact-key hit; cheap, and never raises (an unreadable key is logged once, then not read).
+-- Notes the tick of a talk; cheap, and never raises (an unreadable key is logged once, then not read). A key typed into
+-- a chat or the console, or hit in a menu, is no talk.
 local function read_interact(now)
     if not interact_readable then return end
-    local ok, hit = pcall(interact_hit)
+    local ok, hit = pcall(is_talk_hit)
     if not ok then
         interact_unreadable(hit)
-    elseif hit == true then
+    elseif hit == true and not is_input_blocked() then
         last_interact = now
     end
 end
@@ -559,23 +626,20 @@ function M.reset()
     picked_at = nil
     last_interact = nil
     last_answer = nil
-    M.armed, M.row_keys = false, false
+    release_keys()
 end
 
 -- Whether the set's wait is over (S3).
 local function is_waited(found, now)
-    if found.waited then return true end
-    if now - found.wait_from < M.REPLY_DELAY then return false end
-    found.waited = true
-    return true
+    return now - found.wait_from >= M.REPLY_DELAY
 end
 
 local function update()
+    if disabled then return end
     local was_armed, was_row = M.armed, M.row_keys
-    M.armed, M.row_keys = false, false
+    release_keys()
     local now = Timer.GetTime()
     if picked_at ~= nil and picked_at ~= now then picked_at = nil end
-    if disabled then return end
     read_interact(now)
     -- Cheap exit: no conversation window open.
     if conversation_static.IsDialogOpen ~= true then
@@ -589,47 +653,64 @@ local function update()
     end
     local found = live_replies(box, now)
     if #found.live == 0 then return end
-    if not make_relay() then return end
+    if not has_relay() then return end
     if not is_waited(found, now) then return end
-    -- Numbers show once the set is armed, and stay through a passing block (S6).
-    if found.labels_armed then sync_labels(found) end
-    if covered or is_input_blocked() then return end
-    local mode = keys_mode()
-    M.armed = true
-    M.row_keys = row_picks(mode, found.asked)
-    -- Dimmed while the plain number key does not pick (S6); repainted only when that changes.
-    local dim = not M.row_keys
-    if not found.labels_armed then
-        found.labels_armed = true
-        found.dim = dim
-        sync_labels(found)
-    elseif dim ~= found.dim then
-        dim_labels(found, dim)
+    -- Numbers show once the set is armed, and stay through a passing block, dimmed (S6).
+    if covered or is_input_blocked() then
+        if found.labels_armed then set_labels(found, is_showing_numbers(), true) end
+        return
     end
+    local mode = keys_mode()
+    local alt_needed = is_alt_needed(mode, found.asked)
+    M.armed = true
+    M.row_keys = is_row_picking(mode, alt_needed)
+    M.row_alt = alt_needed
+    found.labels_armed = true
+    set_labels(found, is_showing_numbers(), not M.row_keys)
     local n = pressed_reply(#found.live, M.row_keys, was_row, was_armed)
     if n == nil then return end
     -- The pick ends these replies: the hotbar is free again from the next tick, blocked for the rest of this one.
+    release_keys()
+    local ok, err = has_clicked(found.live[n])
+    if not ok then
+        turn_off("a reply's click failed (" .. tostring(err) .. ").")
+        return
+    end
     picked_at = now
-    M.armed, M.row_keys = false, false
     found.box_answered = true
     last_answer = now
-    if click(found.live[n]) then set_labels(found, false) end
+    set_labels(found, false, found.dim)
 end
 
 -- Hooks (S5, S7) ------------------------------------------------------------------------------------------------------
 
+local think_errors = 0
+
+-- A failing tick releases the keys, hides the numbers and forgets the conversation; MAX_THINK_ERRORS in a row turn the
+-- mod off, and it makes no engine call after that.
 local function on_think()
+    if disabled then return end
     local ok, err = pcall(update)
-    if not ok then
-        M.armed, M.row_keys = false, false
-        log_once("think", "conversation check error (the hotbar works as usual meanwhile): " .. tostring(err))
+    if ok then
+        think_errors = 0
+        return
+    end
+    think_errors = think_errors + 1
+    release_keys()
+    pcall(release)
+    log_once("think", "conversation check error (the hotbar works as usual meanwhile): " .. tostring(err))
+    if think_errors >= M.MAX_THINK_ERRORS then
+        turn_off("the conversation check failed " .. think_errors .. " ticks in a row (" .. tostring(err) .. ").")
     end
 end
 
 -- Before CharacterInventory.UpdateSlotInput: the hotbar uses the same number keys, so it is skipped
--- (PreventExecution) while those keys pick replies, and for the rest of the tick in which a key picked one.
+-- (PreventExecution) while those keys pick replies (where they need Alt, only while Alt is down now), and for the rest
+-- of the tick in which a key picked one.
 local function hotbar(ptable)
-    if (M.armed and M.row_keys) or (picked_at ~= nil and Timer.GetTime() == picked_at) then
+    if disabled then return end
+    local is_row_taken = M.armed and M.row_keys and (not M.row_alt or PlayerInput.IsAltDown() == true)
+    if is_row_taken or (picked_at ~= nil and Timer.GetTime() == picked_at) then
         ptable.PreventExecution = true
     end
 end

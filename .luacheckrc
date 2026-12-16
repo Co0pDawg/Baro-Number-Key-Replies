@@ -7,7 +7,7 @@ max_line_length = 120
 -- Engine globals LuaCs provides; the mod reads them but never assigns them.
 local luacs_globals = {
     "CLIENT", "SERVER", "Hook", "Timer", "LuaUserData", "ConfigService", "SettingBase", "SettingList",
-    "GUI", "Vector2", "Color", "PlayerInput", "Keys", "InputType", "SoundPlayer",
+    "GUI", "Vector2", "Color", "Character", "PlayerInput", "Keys", "InputType", "SoundPlayer",
 }
 
 -- The mod keeps everything local and returns its table (no global).
