@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Number Key Replies' settings, loaded by Lua For Barotrauma through ModConfig.xml; texts in Texts/English.xml. Both
+     are read while the game runs. Keys: which keys pick a reply (Numbers: the number row and the numpad, the number row
+     only while Alt is held in a pop-up; AltNumbers: the number row while Alt is held, and the numpad; Numpad: the
+     numpad only). ShowNumbers: each reply shows its key. -->
+<Configuration>
+  <Settings>
+    <Setting Name="Keys" Type="listString" Value="Numbers">
+      <Values>
+        <Value Value="Numbers" />
+        <Value Value="AltNumbers" />
+        <Value Value="Numpad" />
+      </Values>
+    </Setting>
+    <Setting Name="ShowNumbers" Type="bool" Value="true" />
+  </Settings>
+</Configuration>
