@@ -10,9 +10,10 @@
 -- acts on what think published the tick before, and think picks only when that published state already allowed it,
 -- so one number-row press never both picks a reply and uses a hotbar item. Where the number row needs Alt, the patch
 -- also checks that Alt is down at that moment, so a press in the tick Alt is let go goes to the hotbar. A pick also
--- blocks the hotbar for the rest of its own tick, in case UpdateSlotInput runs after think. The exception is the
--- numpad: the mod leaves the game's own use of it alone, so a numpad key the game binds to something else (voice chat,
--- for example) does both.
+-- blocks the hotbar for the rest of its own tick, in case UpdateSlotInput runs after think. The hotbar is skipped as a
+-- whole, hotbar slots bound to numpad keys included. The exception is the numpad's other uses: a numpad key the game
+-- binds to something else (voice chat, for example) does both, and so does one bound to a hotbar slot while the number
+-- row does not pick.
 --
 -- The wait and the pop-up rule (S3): every set of replies waits REPLY_DELAY, never restarted; the hotbar works as usual
 -- meanwhile. A conversation the player asked for takes the plain number row in Keys = Numbers: a talk (the interact
@@ -176,6 +177,8 @@ end
 
 local setup_ok, setup_err = pcall(function()
     conversation_static = LuaUserData.CreateStatic("Barotrauma.ConversationAction")
+    crew_static = LuaUserData.CreateStatic("Barotrauma.CrewManager")
+    if crew_static == nil then error("CrewManager is not readable") end
     for i = 1, 10 do
         local digit = tostring(i % 10)
         row_keys[i] = Keys["D" .. digit]
@@ -192,14 +195,6 @@ local setup_ok, setup_err = pcall(function()
 end)
 if not setup_ok then
     turn_off("could not set up (" .. tostring(setup_err) .. ").")
-end
-
-do
-    local ok = pcall(function() crew_static = LuaUserData.CreateStatic("Barotrauma.CrewManager") end)
-    if not ok or crew_static == nil then
-        M.log("CrewManager is not readable, so the command menu does not pause the keys.")
-        crew_static = nil
-    end
 end
 
 -- A dimmed number: GUIStyle.TextColorDim's own value (GUIStyle.cs: Color(153, 153, 153, 153)), a grey at lower alpha.
@@ -485,10 +480,12 @@ end
 local function set_labels(found, show, dim)
     if show == found.show and dim == found.dim then return end
     found.show, found.dim = show, dim
-    local visible = show and (not dim or dim_color ~= nil)
+    local visible = show and not labels_failed and (not dim or dim_color ~= nil)
     for_keyed(found, function(button, position)
         if visible then show_label(button, position, dim) else hide_label(button) end
     end)
+    -- A number that can no longer be repainted would lie later: after a failure none is shown.
+    if visible and labels_failed then for_keyed(found, hide_label) end
 end
 
 local function hide_labels(found)
@@ -503,6 +500,28 @@ local function is_recent(at, now)
     return at ~= nil and now - at <= M.INTERACT_WINDOW
 end
 
+-- Whether the box shows a Continue arrow that was not pressed yet. A pressed one stays in InnerFrame without its Frame,
+-- which the game fades out and takes off (ConversationAction.cs AssignActionsToButtons). Not GetChild(i): MoonSharp
+-- picks its generic overload and raises.
+local function is_awaiting_continue(box)
+    local found = false
+    each(box.InnerFrame.Children, function(child)
+        if child ~= nil and child.UserData == M.CONTINUE_TAG and child.Frame.Parent ~= nil then found = true end
+    end)
+    return found
+end
+
+-- Runs the idle clock of a box without live replies. Once it has run out the box stays stale: what comes next in it, a
+-- page or replies, is judged afresh.
+local function update_idle(found, now)
+    if #found.live > 0 or found.is_stale then return end
+    if now - found.dead_since >= M.STALE_AFTER then
+        found.is_stale = true
+    elseif is_awaiting_continue(found.box) then
+        found.dead_since = now
+    end
+end
+
 -- The live replies of `box`, read again only when the box, its list's child count or a cached reply's state changed.
 -- A new set of replies starts its wait; it is asked for when the box was asked for (a talk, or a reply answered,
 -- within INTERACT_WINDOW before the box was first shown: the same conversation going on in a new box) or the player
@@ -515,7 +534,7 @@ local function live_replies(box, now)
     if same_box then
         content = old.content
         count = content.CountChildren
-        if #old.live == 0 and box.FindChild(M.CONTINUE_TAG, true) ~= nil then old.dead_since = now end
+        update_idle(old, now)
         if count == old.count and is_still_live(old.live) then return old end
     else
         content = box.FindChild(M.LIST_TAG, true).Content
@@ -523,14 +542,12 @@ local function live_replies(box, now)
         count = content.CountChildren
     end
     local live = scan(content)
-    if same_box and is_same_set(old.live, live) then
+    local is_stale = same_box and old.is_stale
+    if same_box and not is_stale and is_same_set(old.live, live) then
         old.count = count
         return old
     end
     if old ~= nil and is_answered(old.live) then last_answer = now end
-    local dead_since = nil
-    if #live == 0 then dead_since = same_box and old.dead_since or now end
-    local is_stale = same_box and old.dead_since ~= nil and now - old.dead_since >= M.STALE_AFTER
     local box_asked, box_answered
     if same_box and not is_stale then
         box_asked = old.box_asked
@@ -541,7 +558,7 @@ local function live_replies(box, now)
     end
     hide_labels(old)
     seen = {
-        box = box, content = content, count = count, live = live, wait_from = now, dead_since = dead_since,
+        box = box, content = content, count = count, live = live, wait_from = now, dead_since = now, is_stale = false,
         asked = box_asked or box_answered, box_asked = box_asked, box_answered = box_answered,
         labels_armed = false, show = false, dim = false,
     }
@@ -574,8 +591,7 @@ local function is_input_blocked()
         log_once("blocking", "could not read InputBlockingMenuOpen (" .. tostring(open) .. "); the keys stay off.")
         return true
     end
-    if open == true then return true end
-    return crew_static ~= nil and crew_static.IsCommandInterfaceOpen == true
+    return open ~= false or crew_static.IsCommandInterfaceOpen ~= false
 end
 
 -- Whether the number row needs Alt held to pick (S3): in AltNumbers, and in Numbers for a pop-up.
@@ -735,8 +751,14 @@ if not disabled then
     end
 end
 
-Hook.Add("think", "NumberKeyReplies.think", on_think)
-Hook.Add("roundEnd", "NumberKeyReplies.roundEnd", on_round_end)
+-- Also when off: an earlier load's callbacks are replaced.
+do
+    local ok, err = pcall(function()
+        Hook.Add("think", "NumberKeyReplies.think", on_think)
+        Hook.Add("roundEnd", "NumberKeyReplies.roundEnd", on_round_end)
+    end)
+    if not ok and not disabled then turn_off("could not add its hooks (" .. tostring(err) .. ").") end
+end
 
 if not disabled then
     M.enabled = true

@@ -217,10 +217,14 @@ new_component = function(type_name, parent, extra, getters, private)
     for key, fn in pairs(getters or {}) do all_getters[key] = fn end
     local comp, values
     all_getters.CountChildren = function() return #world.kids[comp] end
+    all_getters.Parent = function() return world.parents[comp] end
+    all_getters.Children = function() return clr_enumerable({ table.unpack(world.kids[comp]), }) end
     comp, values = object(type_name, fields, all_getters, private)
     world.kids[comp] = {}
     values.FindChild = method(comp, function(data, recursive) return find_child(comp, data, recursive) end)
     values.GetChildByUserData = method(comp, function(data) return find_child(comp, data, false) end)
+    -- MoonSharp picks the generic GetChild<T>() for GetChild(index) and raises (probed on the real DLL).
+    values.GetChild = method(comp, function() error("GetChild: type argument violates the constraint") end)
     values.GetAllChildren = method(comp, function()
         world.scans = world.scans + 1
         if world.opts.userdata_lists then return clr_list(all_children(comp, {})) end
@@ -250,7 +254,7 @@ end
 local function new_message_box(kind, data)
     local box, values = new_component("Barotrauma.GUIMessageBox", nil,
         { MessageBoxType = kind, Closed = false, DrawOnTop = false, OnEnterPressed = NIL, Buttons = NIL,
-            UserData = data or NIL, },
+            UserData = data or NIL, InnerFrame = NIL, },
         nil, { Buttons = true, })
     values.Close = method(box, function()
         values.Closed = true
@@ -317,6 +321,7 @@ local function create_dialog(opts)
         box = new_message_box(MESSAGE_BOX_TYPE.InGame, data)
         world.last_box = box
         local inner = new_component("Barotrauma.GUIFrame", box)
+        box.InnerFrame = inner
         local list_values
         list, list_values = new_component("Barotrauma.GUIListBox", inner, { Content = NIL, })
         list_values.Content = new_component("Barotrauma.GUIFrame", list)
@@ -340,8 +345,9 @@ local function create_dialog(opts)
     local closing = {}
     for _, index in ipairs(opts.closing or {}) do closing[index] = true end
     if #options == 0 and not opts.no_close then
-        local continue = new_component("Barotrauma.GUIButton", world.kids[box][1])
+        local continue = new_component("Barotrauma.GUIButton", world.kids[box][1], { Frame = NIL, })
         continue.UserData = "ContinueButton"
+        continue.Frame = new_component("Barotrauma.GUIFrame", continue)
     end
     for i, button in ipairs(buttons) do
         button.UserData = i - 1
@@ -365,6 +371,16 @@ local function create_dialog(opts)
         end
     end
     return box, buttons
+end
+
+-- The Continue arrow pressed in a conversation that goes on: the game fades its Frame out and takes it off the button,
+-- and the button itself stays in InnerFrame.
+local function press_continue(box)
+    for child in box.InnerFrame.Children do
+        if child.UserData == "ContinueButton" and child.Frame.Parent ~= nil then
+            child.Frame.RectTransform.Parent = nil
+        end
+    end
 end
 
 -- Global stubs -----------------------------------------------------------------------------------------------------
@@ -411,6 +427,7 @@ local function reset_stubs(opts)
     Hook = {
         HookMethodType = { Before = 1, After = 2, },
         Add = function(event, name, fn)
+            if opts.hook_fails == event then error("hook failed") end
             world.hooks[event] = world.hooks[event] or {}
             world.hooks[event][name] = fn
         end,
@@ -1453,16 +1470,6 @@ test("a pop-up: the numbers change color only when Alt changes, not every tick",
     eq("one repaint per label when Alt goes up", world.paints, painted + 4)
 end)
 
-test("a pop-up: NumPad1 picks", function()
-    reset_stubs()
-    local mod = load_mod()
-    create_dialog({ options = options(2), })
-    tick()
-    idle(mod.REPLY_DELAY + 0.1)
-    tick({ "NumPad1", })
-    eq("first reply", world.selected[1], 0)
-end)
-
 test("a pop-up answered with the numpad: plain numbers work in the same conversation after that", function()
     reset_stubs()
     local mod = load_mod()
@@ -1879,12 +1886,49 @@ test("a page read for over 30 s before its Continue arrow is pressed stays part 
     local box = talk({ options = {}, })
     tick()
     idle(45)
+    press_continue(box)
+    idle(1)
     eq("same box", create_dialog({ options = options(2), }), box)
     tick()
     idle(mod.REPLY_DELAY + 0.1)
     check("still asked for", mod.row_keys == true)
     tick({ "D2", })
     eq("plain 2 picks", world.selected[1], 1)
+end)
+
+test("a pressed Continue arrow does not hold the 30 s clock", function()
+    reset_stubs()
+    local mod = load_mod()
+    local box = talk({ options = {}, })
+    tick()
+    press_continue(box)
+    idle(31)
+    eq("same box", create_dialog({ options = options(2), }), box)
+    tick()
+    idle(mod.REPLY_DELAY + 0.1)
+    check("a pop-up", mod.row_keys == false)
+    eq("plain 1: hotbar used", tick({ "D1", }), true)
+    eq("no pick", #world.selected, 0)
+end)
+
+test("a new page after the 30 s does not bring the old talk back; a new talk does", function()
+    for _, again in ipairs({ false, true, }) do
+        reset_stubs()
+        local mod = load_mod()
+        local box = armed_talk(mod)
+        tick({ "D1", })
+        idle(31)
+        local page = again and talk({ options = {}, }) or create_dialog({ options = {}, })
+        eq("same box", page, box)
+        tick()
+        idle(5)
+        press_continue(box)
+        idle(1)
+        create_dialog({ options = options(2), })
+        tick()
+        idle(mod.REPLY_DELAY + 0.1)
+        eq(again and "asked for again" or "a pop-up", mod.row_keys, again)
+    end
 end)
 
 test("a pop-up: Alt let go in the same tick as the digit gives the hotbar the key and picks nothing", function()
@@ -1994,15 +2038,19 @@ test("a label shown again gets its text set", function()
     eq("text set again", label_of(buttons[1]).Text, "1")
 end)
 
-test("after a label failure, the labels made before it are still hidden", function()
+test("after a label failure, the labels made before it are hidden at once and stay hidden", function()
     reset_stubs({ label_fails_after = 1, })
     local mod = load_mod()
     local _, buttons = armed_talk(mod)
-    check("the first label made", label_of(buttons[1]) ~= nil and label_of(buttons[1]).Visible == true)
+    check("the first label made, and hidden", label_of(buttons[1]) ~= nil and label_of(buttons[1]).Visible == false)
     eq("failure logged", printed_count("could not show the number keys"), 1)
+    world.command = true
+    tick()
+    world.command = false
+    tick()
+    check("still hidden after a block", label_of(buttons[1]).Visible == false)
     tick({ "D2", })
     eq("picked", world.selected[1], 1)
-    check("the first label hidden after the pick", label_of(buttons[1]).Visible == false)
 end)
 
 test("a setting whose Value raises keeps its last good value, said once", function()
@@ -2042,13 +2090,37 @@ test("userdata lists (Count, 0-based) for MessageBoxes and the children", functi
     eq("second reply of the continuation", world.clicked[2], more[2])
 end)
 
-test("CrewManager missing: said once, the keys work", function()
+test("CrewManager missing: the mod is off, said once", function()
     reset_stubs({ no_crew = true, })
     local mod = load_mod()
-    eq("said once", printed_count("CrewManager is not readable"), 1)
+    eq("said once", printed_count("is off until the next load"), 1)
+    check("off", mod.enabled == false)
+    talk({ options = options(2), })
+    idle(mod.REPLY_DELAY + 0.1)
+    eq("hotbar used", tick({ "D1", }), true)
+    eq("no pick", #world.selected, 0)
+end)
+
+test("the command menu's state unreadable: no pick", function()
+    reset_stubs()
+    local mod = load_mod()
     armed_talk(mod)
-    tick({ "D1", })
-    eq("picked", world.selected[1], 0)
+    world.command = nil
+    tick()
+    tick({ "NumPad1", })
+    eq("no pick", #world.selected, 0)
+end)
+
+test("a hook that cannot be added turns the mod off, the one already added included", function()
+    reset_stubs({ hook_fails = "roundEnd", })
+    local mod = load_mod()
+    eq("said once", printed_count("could not add its hooks"), 1)
+    eq("no loaded line", printed_count("loaded (v"), 0)
+    check("off", mod.enabled == false)
+    talk({ options = options(2), })
+    idle(mod.REPLY_DELAY + 0.1)
+    eq("hotbar used", tick({ "D1", }), true)
+    eq("no pick", #world.selected, 0)
 end)
 
 test("ConfigService missing: Numbers and numbers shown, no 'not found' line", function()
