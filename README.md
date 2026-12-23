@@ -2,6 +2,8 @@
 
 A Barotrauma mod: answer conversations with the number keys.
 
+Subscribe on the [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3861810221).
+
 While a conversation shows reply options, **1** picks the first reply, **2** the second, and so on, with **0** for the tenth. The pick works exactly like a mouse click on that reply, so the conversation goes on, closes or sends your answer in multiplayer just as it would with the mouse.
 
 It works for every conversation in the game and in the DLCs, including conversations that continue in the same window, such as the outpost manager's menus.
