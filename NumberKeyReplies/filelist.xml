@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<contentpackage name="Number Key Replies" corepackage="false" modversion="0.1.0" gameversion="1.15.38.1">
+<contentpackage name="Number Key Replies" corepackage="false" modversion="0.1.0" gameversion="1.15.41.0" steamworkshopid="3861810221">
   <Text file="%ModDir%/Texts/English.xml" />
 </contentpackage>
