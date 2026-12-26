@@ -43,3 +43,5 @@ Open the console with **F3**. A line starting with `[Number Key Replies]` says w
 ## License
 
 MIT, see `LICENSE`.
+
+<sub>🤖 Generated with [Claude Code](https://claude.com/claude-code), built with [Orc-istration](https://github.com/Co0pDawg/Orc-istration) 🧌 in [Orca ADE](https://github.com/stablyai/orca) 🐋</sub>
